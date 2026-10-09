@@ -13,20 +13,27 @@
 <!-- Firebase -->
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script>
   // ===== Configuración de Firebase (proyecto receptorshellvinedos) =====
   const firebaseConfig = {
-    apiKey: "AIzaSyC7Ui4dFC63AwK4uJr41l_1oq1pE-mMtEQ",
-    authDomain: "receptorshellvinedos.firebaseapp.com",
-    databaseURL: "https://receptorshellvinedos-default-rtdb.firebaseio.com",
-    projectId: "receptorshellvinedos",
-    storageBucket: "receptorshellvinedos.firebasestorage.app",
-    messagingSenderId: "506263763767",
-    appId: "1:506263763767:web:b341298cae4f145debb8b2",
-    measurementId: "G-99466M80BL"
+    apiKey: "AIzaSyBui-8372sLffI4yG7pLvMAwAqHMzFMkUI",
+    authDomain: "receptorshells.firebaseapp.com",
+    databaseURL: "https://receptorshells-default-rtdb.firebaseio.com",
+    projectId: "receptorshells",
+    storageBucket: "receptorshells.firebasestorage.app",
+    messagingSenderId: "109693415721",
+    appId: "1:109693415721:web:252609cd46121cf357c738",
+    measurementId: "G-MCFX5VCKS8"
   };
   firebase.initializeApp(firebaseConfig);
   const db = firebase.database();
+  const auth = firebase.auth();
+  // App secundaria de Firebase: crea cuentas de empleados o verifica la contraseña
+  // del dueño (paso de autorización) SIN cerrar la sesión de quien está usando el panel.
+  const app2 = firebase.initializeApp(firebaseConfig, 'Secondary');
+  const auth2 = app2.auth();
+  const db2 = app2.database(); // lee con la sesión de la app secundaria (la del dueño al autorizar)
 </script>
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700&family=Poppins:wght@400;500;600&display=swap');
@@ -216,12 +223,14 @@ tr.low td{background:rgba(239,68,68,.08)}
     <div class="flex items-center justify-between mb-4 flex-wrap gap-3">
       <h1 class="logo-font text-2xl font-bold">Reporte de gastos y ganancias</h1>
       <div class="flex items-center gap-2">
-        <select class="inp w-auto" id="rep-range" onchange="renderReportes()">
+        <select class="inp w-auto" id="rep-range" onchange="repRangeChange()">
           <option value="today">Hoy</option>
           <option value="week">Últimos 7 días</option>
           <option value="month">Este mes</option>
           <option value="all">Todo</option>
+          <option value="custom">Fecha específica...</option>
         </select>
+        <button class="btn btn-ghost" onclick="openRepCalendar()" title="Elegir fecha en calendario"><i class="fas fa-calendar-days"></i> <span id="rep-custom-label"></span></button>
         <button class="btn btn-ghost" onclick="window.print()"><i class="fas fa-print"></i> Imprimir</button>
         <button class="btn btn-ghost" onclick="logoutOwner()"><i class="fas fa-right-from-bracket"></i> Salir</button>
       </div>
@@ -603,6 +612,27 @@ tr.low td{background:rgba(239,68,68,.08)}
   </div>
 </div>
 
+<!-- Modal calendario de reportes -->
+<div class="modal-bg" id="repCalModal">
+  <div class="card p-6 w-full max-w-sm">
+    <div class="flex items-center justify-between mb-3">
+      <button class="btn btn-ghost" style="padding:.3rem .6rem" onclick="repCalShift(-1)"><i class="fas fa-chevron-left"></i></button>
+      <h3 class="logo-font text-lg font-bold" id="repCalTitle">Mes</h3>
+      <button class="btn btn-ghost" style="padding:.3rem .6rem" onclick="repCalShift(1)"><i class="fas fa-chevron-right"></i></button>
+    </div>
+    <p id="repCalRangeLbl" class="text-center text-xs text-white/50 mb-2">Elige la fecha de inicio</p>
+    <div class="grid grid-cols-7 gap-1 text-center text-[11px] text-white/40 mb-1">
+      <span>D</span><span>L</span><span>M</span><span>M</span><span>J</span><span>V</span><span>S</span>
+    </div>
+    <div id="repCalGrid" class="grid grid-cols-7 gap-1"></div>
+    <div class="flex gap-2 mt-5">
+      <button class="btn btn-ghost flex-1" onclick="repCalToday()">Hoy</button>
+      <button class="btn btn-ghost flex-1" onclick="repCalReset()">Reiniciar</button>
+      <button class="btn btn-ghost flex-1" onclick="closeModal('repCalModal')">Cerrar</button>
+    </div>
+  </div>
+</div>
+
 <!-- Modal editar platillo del menú -->
 <div class="modal-bg" id="menuItemModal">
   <div class="card p-6 w-full max-w-md max-h-[90vh] overflow-y-auto">
@@ -771,27 +801,50 @@ function beep(){
   }catch(e){}
 }
 
-/* ============ Usuarios, sesión y roles ============ */
-const OWNER={user:'marce',pass:'shellsmarce1'};
+/* ============ Usuarios, sesión y roles (Firebase Authentication) ============ */
 const OWNER_TABS=['costos','reportes','clientes','config'];
 let usersCache={}, currentUser=null;
-try{currentUser=JSON.parse(sessionStorage.getItem('shellsUser')||'null');}catch(e){}
+// El login pide "usuario", pero Firebase Authentication necesita un correo:
+// lo generamos de forma predecible a partir del usuario (no se envía a nadie).
+function userEmail(u){ return norm(u)+'@shellsbread.app'; }
 function isOwner(){return !!currentUser&&currentUser.role==='owner';}
 function userLabel(){return currentUser?(currentUser.name||currentUser.user):'';}
+// Firebase restaura la sesión guardada solo; cuando lo hace (o al cerrar sesión)
+// reconstruimos currentUser leyendo su perfil (nombre/rol) desde la base de datos.
+auth.onAuthStateChanged(function(fbUser){
+  if(fbUser){
+    // Ya hay sesión: ahora sí conectamos los datos en tiempo real.
+    setupListeners();
+    db.ref('users/'+fbUser.uid).once('value').then(function(snap){
+      const prof=snap.val();
+      currentUser=(prof&&prof.role)?{uid:fbUser.uid,user:prof.user||fbUser.email,name:prof.name||prof.user,role:prof.role}:null;
+      applySession();
+    }).catch(function(e){console.error('No se pudo leer el perfil:',e);});
+  }else{
+    stopListeners();
+    currentUser=null;
+    applySession();
+  }
+});
 
 window.doAppLogin=function(){
   const u=norm(document.getElementById('app-user').value);
   const p=document.getElementById('app-pass').value;
-  let user=null;
-  if(u===OWNER.user&&p===OWNER.pass) user={user:'marce',name:'Marce',role:'owner'};
-  else{const rec=usersCache[u]; if(rec&&String(rec.pass)===p) user={user:rec.user,name:rec.name||rec.user,role:'empleado'};}
-  if(!user){document.getElementById('app-login-err').classList.remove('hidden');return;}
-  currentUser=user;try{sessionStorage.setItem('shellsUser',JSON.stringify(user));}catch(e){}
-  document.getElementById('app-login-err').classList.add('hidden');
-  document.getElementById('app-user').value='';document.getElementById('app-pass').value='';
-  applySession();
+  if(!u||!p){document.getElementById('app-login-err').classList.remove('hidden');return;}
+  auth.signInWithEmailAndPassword(userEmail(u),p).then(function(cred){
+    return db.ref('users/'+cred.user.uid).once('value');
+  }).then(function(snap){
+    const prof=snap.val();
+    if(!prof||!prof.role){ auth.signOut(); throw new Error('sin-perfil'); }
+    currentUser={uid:snap.ref.key,user:prof.user||u,name:prof.name||prof.user||u,role:prof.role};
+    document.getElementById('app-login-err').classList.add('hidden');
+    document.getElementById('app-user').value='';document.getElementById('app-pass').value='';
+    applySession();
+  }).catch(function(){
+    document.getElementById('app-login-err').classList.remove('hidden');
+  });
 };
-window.appLogout=function(){currentUser=null;try{sessionStorage.removeItem('shellsUser');}catch(e){}activeTab='cocina';applySession();};
+window.appLogout=function(){currentUser=null;auth.signOut();activeTab='cocina';applySession();};
 function applySession(){
   const logged=!!currentUser;
   document.getElementById('loginScreen').classList.toggle('hidden',logged);
@@ -816,34 +869,56 @@ window.cancelLogin=function(){authAction=null;closeModal('loginModal');};
 window.doLogin=function(){
   const u=norm(document.getElementById('login-user').value);
   const p=document.getElementById('login-pass').value;
-  if(u===OWNER.user&&p===OWNER.pass){
-    document.getElementById('login-err').classList.add('hidden');
+  document.getElementById('login-err').classList.add('hidden');
+  // Verifica usuario+contraseña del dueño con una app de Firebase secundaria,
+  // así no se cierra la sesión de quien está usando el panel ahora mismo.
+  auth2.signInWithEmailAndPassword(userEmail(u),p).then(function(cred){
+    return db2.ref('users/'+cred.user.uid+'/role').once('value').then(function(snap){
+      const ok=snap.val()==='owner';
+      return auth2.signOut().then(function(){return ok;});
+    });
+  }).then(function(ok){
+    if(!ok){document.getElementById('login-err').classList.remove('hidden');return;}
     document.getElementById('login-user').value='';document.getElementById('login-pass').value='';
     closeModal('loginModal');
     if(authAction){const a=authAction;authAction=null;a();}
-  }else{document.getElementById('login-err').classList.remove('hidden');}
+  }).catch(function(){
+    auth2.signOut().catch(function(){});
+    document.getElementById('login-err').classList.remove('hidden');
+  });
 };
 window.logoutOwner=function(){switchTab('cocina');};
 
-/* ============ Config: alta de usuarios ============ */
+/* ============ Config: alta de usuarios (crea cuenta real de Firebase Authentication) ============ */
 window.saveUser=function(){
   const name=document.getElementById('cfg-name').value.trim();
   const user=norm(document.getElementById('cfg-user').value);
   const pass=document.getElementById('cfg-pass').value;
   if(!name||!user||!pass){showToast('Completa nombre, usuario y contraseña');return;}
-  if(user===OWNER.user){showToast('Ese usuario está reservado');return;}
-  db.ref('users/'+user).set({user,name,pass,role:'empleado'});
-  document.getElementById('cfg-name').value='';document.getElementById('cfg-user').value='';document.getElementById('cfg-pass').value='';
-  showToast('Usuario creado');
+  if(pass.length<6){showToast('La contraseña debe tener al menos 6 caracteres');return;}
+  auth2.createUserWithEmailAndPassword(userEmail(user),pass).then(function(cred){
+    return db.ref('users/'+cred.user.uid).set({user,name,role:'empleado'}).then(function(){return auth2.signOut();});
+  }).then(function(){
+    document.getElementById('cfg-name').value='';document.getElementById('cfg-user').value='';document.getElementById('cfg-pass').value='';
+    showToast('Usuario creado');
+  }).catch(function(e){
+    console.error(e);
+    auth2.signOut().catch(function(){});
+    showToast(e&&e.code==='auth/email-already-in-use'?'Ese usuario ya existe':'No se pudo crear el usuario');
+  });
 };
-window.delUser=function(u){if(!confirm('¿Eliminar este usuario?'))return;db.ref('users/'+u).remove();};
+window.delUser=function(uidToRemove){
+  if(!confirm('¿Quitar el acceso de este usuario? Ya no podrá entrar al panel (su cuenta de acceso no queda eliminada, solo pierde el permiso).'))return;
+  db.ref('users/'+uidToRemove).remove();
+};
 function renderConfig(){
   const list=document.getElementById('cfg-list');if(!list)return;
-  const us=Object.values(usersCache).filter(Boolean);
-  list.innerHTML = `<div class="flex items-center justify-between py-2 border-b border-white/10"><div><p class="text-sm font-medium">Marce <span class="tag" style="background:rgba(245,196,0,.15);color:#F5C400">Dueño</span></p><p class="text-xs text-white/40">usuario: marce</p></div></div>` +
-   (us.length?us.map(u=>`<div class="flex items-center justify-between py-2 border-b border-white/5">
+  const ownerEntry=Object.values(usersCache).find(v=>v&&v.role==='owner');
+  const us=Object.entries(usersCache).filter(([,v])=>v&&v.role!=='owner');
+  list.innerHTML = `<div class="flex items-center justify-between py-2 border-b border-white/10"><div><p class="text-sm font-medium">${ownerEntry?(ownerEntry.name||ownerEntry.user):'Dueño'} <span class="tag" style="background:rgba(245,196,0,.15);color:#F5C400">Dueño</span></p><p class="text-xs text-white/40">usuario: ${ownerEntry?ownerEntry.user:'—'}</p></div></div>` +
+   (us.length?us.map(([uidKey,u])=>`<div class="flex items-center justify-between py-2 border-b border-white/5">
       <div><p class="text-sm font-medium">${u.name||u.user}</p><p class="text-xs text-white/40">usuario: ${u.user}</p></div>
-      <button class="btn btn-ghost" style="padding:.3rem .55rem" onclick="delUser('${ea(u.user)}')" title="Eliminar"><i class="fas fa-trash"></i></button>
+      <button class="btn btn-ghost" style="padding:.3rem .55rem" onclick="delUser('${ea(uidKey)}')" title="Quitar acceso"><i class="fas fa-trash"></i></button>
     </div>`).join(''):'<p class="text-white/30 text-sm py-3 text-center">Sin empleados aún.</p>');
   renderMenuEditor();
   renderDiscounts();
@@ -951,15 +1026,25 @@ window.delMenuItem=function(idx){
   ensureDraft();menuDraft[menuCat].splice(idx,1);renderMenuEditor();showToast('Eliminado (recuerda Guardar cambios)');
 };
 window.saveMenu=function(){
+  // Nunca guardar si el menú real de Firebase no ha cargado: el borrador saldría del
+  // menú por defecto y sobrescribiría los cambios que ya estaban guardados.
+  if(!menuLoaded){showToast('⚠️ El menú aún no carga de Firebase. Revisa tu internet y recarga la página.');return;}
   ensureDraft();
-  db.ref('menu').set(menuDraft);
-  showToast('Menú guardado ✓ (POS y cliente actualizados)');
+  const draft=menuDraft;
+  db.ref('menu').set(draft).then(function(){
+    showToast('Menú guardado ✓ (POS y cliente actualizados)');
+  }).catch(function(e){
+    console.error('Error al guardar el menú:',e);
+    menuDraft=draft;renderMenuEditor(); // conserva lo que editaste para reintentar
+    showToast('❌ No se guardó el menú: '+(e&&e.code==='PERMISSION_DENIED'?'sin permiso (reglas de Firebase)':'revisa tu internet'));
+  });
 };
 window.restoreMenu=function(){
   if(!confirm('¿Restaurar el menú original? Se perderán tus cambios guardados.'))return;
-  menuDraft=JSON.parse(JSON.stringify(DEFAULT_MENU));
-  db.ref('menu').remove();
-  renderMenuEditor();showToast('Menú restaurado al original');
+  db.ref('menu').remove().then(function(){
+    menuDraft=JSON.parse(JSON.stringify(DEFAULT_MENU));
+    renderMenuEditor();showToast('Menú restaurado al original');
+  }).catch(function(e){console.error(e);showToast('❌ No se pudo restaurar el menú');});
 };
 
 /* ============ Tabs ============ */
@@ -981,6 +1066,7 @@ function inRange(v,range){
   if(range==='today')return day===today;
   if(range==='month')return day.slice(0,7)===today.slice(0,7);
   if(range==='week'){const wa=tzDateStr(new Date(Date.now()-6*86400000));return day>=wa&&day<=today;}
+  if(range==='custom')return (repRangeStart&&repRangeEnd)?(day>=repRangeStart&&day<=repRangeEnd):false;
   return true;
 }
 function elapsed(iso){
@@ -1290,10 +1376,38 @@ const BIZ={
   tel:"871 170 7588",
   social:"https://instagram.com/shells_bread"
 };
-const TK={logo:null, qr:null, qrImg:null};
+const TK={logo:null, qr:null, qrImg:null, logoBW:null};
 function imgToData(src){return new Promise(res=>{const img=new Image();img.crossOrigin='anonymous';img.onload=()=>{try{const c=document.createElement('canvas');c.width=img.naturalWidth||300;c.height=img.naturalHeight||150;c.getContext('2d').drawImage(img,0,0);res({url:c.toDataURL('image/png'),w:c.width,h:c.height});}catch(e){res(null);}};img.onerror=()=>res(null);img.src=src;});}
+/* Convierte una imagen a blanco y negro puro (sin grises) para que se vea nítida al imprimir en la impresora térmica de 58mm */
+function imgToBW(src,threshold){
+  threshold=threshold==null?150:threshold;
+  return new Promise(res=>{
+    const img=new Image();img.crossOrigin='anonymous';
+    img.onload=()=>{
+      try{
+        const w=img.naturalWidth||300,h=img.naturalHeight||150;
+        const c=document.createElement('canvas');c.width=w;c.height=h;
+        const ctx=c.getContext('2d');
+        ctx.fillStyle='#fff';ctx.fillRect(0,0,w,h);
+        ctx.drawImage(img,0,0);
+        const d=ctx.getImageData(0,0,w,h);
+        for(let i=0;i<d.data.length;i+=4){
+          const a=d.data[i+3];
+          const lum=d.data[i]*0.299+d.data[i+1]*0.587+d.data[i+2]*0.114;
+          const v=(a<80||lum>threshold)?255:0;
+          d.data[i]=d.data[i+1]=d.data[i+2]=v;d.data[i+3]=255;
+        }
+        ctx.putImageData(d,0,0);
+        res({url:c.toDataURL('image/png'),w,h});
+      }catch(e){res(null);}
+    };
+    img.onerror=()=>res(null);
+    img.src=src;
+  });
+}
 imgToData('logtiket.png').then(d=>{TK.logo=d;});
 imgToData('qrred.png').then(d=>{TK.qrImg=d;});
+imgToBW('logtiket.png').then(d=>{TK.logoBW=d;});
 try{if(window.QRCode&&QRCode.toDataURL)QRCode.toDataURL(BIZ.social,{margin:1,width:220}).then(u=>{TK.qr=u;}).catch(()=>{});}catch(e){}
 function metodoLabel(m){return m?m.charAt(0).toUpperCase()+m.slice(1):'';}
 
@@ -1354,16 +1468,20 @@ window.shareTicket=function(id){const o=ordersCache[id];if(!o)return;shareTicket
 function ticketHTML(o){
   const rows=(o.items||[]).map(i=>`<tr><td>${i.qty}x ${itemLabel(i)}${i.note?'<br><span style="font-size:10px">• '+i.note+'</span>':''}${(i.extras||[]).map(e=>'<br><span style="font-size:10px">+ '+e.name+' '+money(e.price)+'</span>').join('')}${i.discount&&i.discount.type?'<br><span style="font-size:10px">'+discLabel(i.discount)+' -'+money(lineDiscount(i))+'</span>':''}</td><td style="text-align:right;vertical-align:top">${money(lineTotal(i))}</td></tr>`).join('');
   const efe=o.paymentMethod==='efectivo'&&(+o.paidCash)?`<div class="row"><span>Efectivo</span><span>${money(o.paidCash)}</span></div><div class="row"><span>Cambio</span><span>${money(o.paidChange||0)}</span></div>`:'';
-  const qrHtml=TK.qr?`<img src="${TK.qr}" style="width:110px;height:110px">`:`<img src="qrred.png" style="width:110px;height:110px" onerror="this.style.display='none'">`;
+  const qrHtml=TK.qr?`<img src="${TK.qr}" style="width:26mm;height:26mm">`:`<img src="qrred.png" style="width:26mm;height:26mm" onerror="this.style.display='none'">`;
+  const logoSrc=TK.logoBW?TK.logoBW.url:'logtiket.png';
   return `<html><head><meta charset="utf-8"><title>Ticket #${String(o.id).slice(-4)}</title><style>
-    *{font-family:'Courier New',monospace}body{width:280px;margin:0 auto;padding:10px;color:#000}
-    h2{text-align:center;margin:4px 0;font-size:18px}p{margin:2px 0;text-align:center;font-size:11px}
-    img.logo{display:block;margin:0 auto 4px;max-width:150px;max-height:80px}
-    table{width:100%;border-collapse:collapse;font-size:12px;margin-top:6px}td{padding:2px 0;vertical-align:top}
-    .hr{border-top:1px dashed #000;margin:6px 0}.tot{display:flex;justify-content:space-between;font-weight:bold;font-size:15px}
-    .row{display:flex;justify-content:space-between;font-size:12px}
+    @page{size:58mm auto;margin:0}
+    *{font-family:'Courier New',monospace;color:#000!important;background:#fff!important}
+    body{width:50mm;margin:0 auto;padding:1mm 2mm}
+    h2{text-align:center;margin:4px 0;font-size:15px}p{margin:2px 0;text-align:center;font-size:10px}
+    img.logo{display:block;margin:0 auto 4px;max-width:32mm;max-height:22mm;filter:grayscale(1) contrast(3)}
+    table{width:100%;border-collapse:collapse;font-size:11px;margin-top:6px}td{padding:2px 0;vertical-align:top}
+    .hr{border-top:1px dashed #000;margin:6px 0}.tot{display:flex;justify-content:space-between;font-weight:bold;font-size:13px}
+    .row{display:flex;justify-content:space-between;font-size:11px}
+    img{filter:grayscale(1) contrast(2)}
   </style></head><body onload="setTimeout(function(){window.print()},400)">
-    <img class="logo" src="logtiket.png" onerror="this.style.display='none'">
+    <img class="logo" src="${logoSrc}" onerror="this.style.display='none'">
     <h2>${BIZ.name}</h2>
     ${BIZ.addr.map(l=>`<p>${l}</p>`).join('')}
     <p>Tel: ${BIZ.tel}</p>
@@ -1431,6 +1549,24 @@ window.posAdd=function(name,price,size){
 window.posRemove=function(name,size){
   size=size||''; const idx=posCart.findIndex(i=>posKey(i.name,i.size)===posKey(name,size));
   if(idx<0)return; if(posCart[idx].qty>1)posCart[idx].qty--; else posCart.splice(idx,1);
+  renderPOS();
+};
+window.posSetQty=function(name,price,size,val){
+  size=size||'';
+  let q=Math.floor(+val);
+  if(!isFinite(q)||q<0)q=0;
+  const key=posKey(name,size);
+  const idx=posCart.findIndex(i=>posKey(i.name,i.size)===key);
+  if(q<=0){ if(idx>=0)posCart.splice(idx,1); }
+  else if(idx>=0){ posCart[idx].qty=q; }
+  else { posCart.push({name,price:+price,size,qty:q,note:'',extras:[]}); }
+  renderPOS();
+};
+window.posSetQtyIdx=function(idx,val){
+  const it=posCart[idx]; if(!it)return;
+  let q=Math.floor(+val);
+  if(!isFinite(q)||q<0)q=0;
+  if(q<=0){posCart.splice(idx,1);} else {it.qty=q;}
   renderPOS();
 };
 /* --- extras --- */
@@ -1510,14 +1646,19 @@ function renderPOS(){
     const sizes=hasSizes?`<div class="flex items-center gap-2 flex-wrap mt-2"><span class="text-white/40 text-[11px]">Tamaño:</span>`+it.sizes.map(s=>{const sn=sizeName(s);return `<button class="pos-size ${sel.size===sn?'selected':''}" onclick="posPickSize('${ea(it.name)}',${s.price},'${ea(sn)}')">${shortSize(sn)}<br><span style="font-size:.72rem;font-weight:600">$${s.price}</span></button>`;}).join('')+`</div>`:'';
     const badge=hasSizes?` <span class="text-[10px] bg-[#F5C400] text-black rounded px-1.5 py-0.5 font-bold align-middle">${shortSize(sel.size)}</span>`:'';
     const catTag=q?`<span class="text-white/30 text-[10px] block">${SECTION_TITLES[cat]||cat}</span>`:'';
-    const ctrl=qty>0?`<div class="flex items-center gap-2 flex-shrink-0"><button class="qty-btn bg-white/15 text-white" onclick="posRemove('${ea(it.name)}','${ea(sel.size||'')}')">−</button><span class="gold font-bold w-6 text-center">${qty}</span><button class="qty-btn bg-[#F5C400] text-black" onclick="posAdd('${ea(it.name)}',${sel.price},'${ea(sel.size||'')}')">+</button></div>`:`<button class="add-btn bg-[#F5C400] text-black w-9 h-9 rounded-full font-bold text-xl flex items-center justify-center flex-shrink-0" onclick="posAdd('${ea(it.name)}',${sel.price},'${ea(sel.size||'')}')">+</button>`;
+    const ctrl=`<div class="flex items-center gap-1 flex-shrink-0">`+
+      (qty>0?`<button class="qty-btn bg-white/15 text-white w-7 h-7 rounded-full" onclick="posRemove('${ea(it.name)}','${ea(sel.size||'')}')">−</button>`:'')+
+      `<input type="number" min="0" step="1" inputmode="numeric" class="inp text-center" style="width:3.2rem;padding:.25rem .1rem" value="${qty||''}" placeholder="0" onfocus="this.select()" onclick="event.stopPropagation()" onchange="posSetQty('${ea(it.name)}',${sel.price},'${ea(sel.size||'')}',this.value)">`+
+      `<button class="qty-btn bg-[#F5C400] text-black w-7 h-7 rounded-full font-bold" onclick="posAdd('${ea(it.name)}',${sel.price},'${ea(sel.size||'')}')">+</button>`+
+      `</div>`;
     return `<div class="flex justify-between items-center gap-3 py-2 border-b border-white/10"><div class="flex-1 min-w-0">${catTag}<p class="text-sm font-medium">${it.name}${badge}</p><p class="text-[#F5C400] text-xs" id="pos-price-${slug}">$${sel.price}</p>${sizes}</div>${ctrl}</div>`;
   }).join(''):'<p class="text-white/30 text-sm text-center py-8">Sin resultados para "'+q+'"</p>';
   const tk=document.getElementById('pos-ticket');
   if(!posCart.length){tk.innerHTML='<p class="text-white/30 text-sm text-center py-6">Sin productos aún</p>';}
   else tk.innerHTML=posCart.map((i,idx)=>`<div class="border-b border-white/5 py-1.5">
-      <div class="flex items-center justify-between gap-2 text-sm">
-        <span class="flex-1 min-w-0 truncate">${i.qty}× ${itemLabel(i)}</span>
+      <div class="flex items-center gap-2 text-sm">
+        <input type="number" min="0" step="1" inputmode="numeric" class="inp text-center" style="width:2.7rem;padding:.15rem .1rem;font-size:.75rem" value="${i.qty}" onfocus="this.select()" onchange="posSetQtyIdx(${idx},this.value)">
+        <span class="flex-1 min-w-0 truncate">× ${itemLabel(i)}</span>
         <span class="gold">${money(lineTotal(i))}</span>
         <button class="text-white/40 hover:text-red-400 ml-1" onclick="posRemove('${ea(i.name)}','${ea(i.size||'')}')">✕</button>
       </div>
@@ -1725,6 +1866,77 @@ window.saveCosts=function(){
 };
 
 /* ============ REPORTES ============ */
+let repRangeStart=null, repRangeEnd=null, repCalMonth=null, repPickStage='start';
+function repRangeChange(){
+  const v=document.getElementById('rep-range').value;
+  if(v==='custom'){ openRepCalendar(); return; }
+  document.getElementById('rep-custom-label').textContent='';
+  renderReportes();
+}
+window.openRepCalendar=function(){
+  repCalMonth=repRangeStart?repRangeStart.slice(0,7):todayStr().slice(0,7);
+  renderRepCal();
+  openModal('repCalModal');
+};
+window.repCalShift=function(n){
+  const [y,m]=repCalMonth.split('-').map(Number);
+  const d=new Date(y,m-1+n,1);
+  repCalMonth=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');
+  renderRepCal();
+};
+window.repCalToday=function(){
+  const t=todayStr();
+  repRangeStart=t; repRangeEnd=t; repPickStage='start';
+  applyRepRange();
+};
+window.repCalReset=function(){
+  repRangeStart=null; repRangeEnd=null; repPickStage='start';
+  repCalMonth=todayStr().slice(0,7);
+  renderRepCal();
+};
+function renderRepCal(){
+  const [y,m]=repCalMonth.split('-').map(Number);
+  document.getElementById('repCalTitle').textContent=(MESES[m-1]||m)+' '+y;
+  const startDow=new Date(y,m-1,1).getDay();
+  const daysInMonth=new Date(y,m,0).getDate();
+  const today=todayStr();
+  let cells=[];
+  for(let i=0;i<startDow;i++)cells.push('<span></span>');
+  for(let d=1;d<=daysInMonth;d++){
+    const ds=y+'-'+String(m).padStart(2,'0')+'-'+String(d).padStart(2,'0');
+    const isToday=ds===today;
+    const isStart=ds===repRangeStart, isEnd=ds===repRangeEnd;
+    const inBetween=repRangeStart&&repRangeEnd&&ds>repRangeStart&&ds<repRangeEnd;
+    let style='';
+    if(isStart||isEnd) style='background:#F5C400;color:#000;border-color:#F5C400;font-weight:700';
+    else if(inBetween) style='background:rgba(245,196,0,.22);border-color:rgba(245,196,0,.5)';
+    else if(isToday) style='border-color:#F5C400';
+    cells.push(`<button class="size-btn" style="padding:.4rem 0;${style}" onclick="repCalPick('${ds}')">${d}</button>`);
+  }
+  document.getElementById('repCalGrid').innerHTML=cells.join('');
+  const lbl=document.getElementById('repCalRangeLbl');
+  if(!repRangeStart) lbl.textContent='Elige la fecha de inicio';
+  else if(repPickStage==='end') lbl.textContent='Desde '+repRangeStart.split('-').reverse().join('/')+' — elige la fecha final';
+  else lbl.textContent='Desde '+repRangeStart.split('-').reverse().join('/')+(repRangeEnd&&repRangeEnd!==repRangeStart?' hasta '+repRangeEnd.split('-').reverse().join('/'):'');
+}
+window.repCalPick=function(ds){
+  if(repPickStage==='start'||!repRangeStart){
+    repRangeStart=ds; repRangeEnd=null; repPickStage='end';
+    renderRepCal();
+    return;
+  }
+  if(ds<repRangeStart){ repRangeEnd=repRangeStart; repRangeStart=ds; } else { repRangeEnd=ds; }
+  applyRepRange();
+};
+function applyRepRange(){
+  repPickStage='start';
+  document.getElementById('rep-range').value='custom';
+  const s=repRangeStart.split('-').reverse().join('/');
+  const e=repRangeEnd.split('-').reverse().join('/');
+  document.getElementById('rep-custom-label').textContent = s===e ? s : (s+' – '+e);
+  closeModal('repCalModal');
+  renderReportes();
+}
 function renderReportes(){
   const range=document.getElementById('rep-range').value;
   const costs=getCosts();
@@ -1919,32 +2131,53 @@ function renderAll(){
 }
 
 /* ============ Listeners en tiempo real de Firebase ============ */
-let lastNew=0, firstSnapshot=true;
+// Las reglas de Firebase exigen sesión iniciada para leer. Si un listener se conecta sin
+// sesión (o el token vence y no se renueva a tiempo), Firebase lo CANCELA para siempre.
+// Por eso los listeners se conectan solo con sesión activa y se reconectan si se cancelan.
+let lastNew=0, firstSnapshot=true, listenersOn=false, activeRefs=[], menuLoaded=false;
+const OWNER_PATHS=['users','productCosts'];
+function listen(path,cb){
+  const ref=db.ref(path);
+  ref.on('value',cb,function(err){
+    console.warn('Listener cancelado en /'+path+':',err&&err.message);
+    if(path==='menu'){menuLoaded=false;showToast('⚠️ No se pudo leer el menú de Firebase');}
+    // Reintenta mientras siga habiendo sesión (p. ej. el token se renovó).
+    if(OWNER_PATHS.includes(path)&&!isOwner())return; // solo el dueño puede leerlos (reglas): es normal
+    setTimeout(function(){if(listenersOn&&auth.currentUser)listen(path,cb);},5000);
+  });
+  activeRefs.push(ref);
+}
+function stopListeners(){
+  activeRefs.forEach(r=>r.off());activeRefs=[];listenersOn=false;menuLoaded=false;firstSnapshot=true;
+}
 function setupListeners(){
-  db.ref('orders').on('value',s=>{
+  if(listenersOn)return;
+  listenersOn=true;
+  const on=listen;
+  on('orders',s=>{
     ordersCache=s.val()||{};
     const n=getOrders().filter(o=>o.status==='nuevo').length;
     if(!firstSnapshot && n>lastNew){beep();showToast('🔔 ¡Nuevo pedido!');}
     lastNew=n;firstSnapshot=false;
     renderAll();
   });
-  db.ref('inventory').on('value',s=>{invCache=s.val()||{};renderAll();});
-  db.ref('expenses').on('value',s=>{expCache=s.val()||{};renderAll();});
-  db.ref('productCosts').on('value',s=>{
+  on('inventory',s=>{invCache=s.val()||{};renderAll();});
+  on('expenses',s=>{expCache=s.val()||{};renderAll();});
+  on('productCosts',s=>{
     const v=s.val()||[];costsCache={};
     (Array.isArray(v)?v:Object.values(v)).forEach(c=>{if(c&&c.name)costsCache[c.name]=+c.cost;});
     renderAll();
   });
-  db.ref('recipes').on('value',s=>{
+  on('recipes',s=>{
     const v=s.val()||{};recipesCache={};
     Object.values(v).forEach(r=>{if(r&&r.product)recipesCache[norm(r.product)]=r;});
     renderAll();
   });
-  db.ref('settings/fondoByDate').on('value',s=>{fondoByDate=s.val()||{};const t=fondoByDate[todayStr()];cashFloatCache=t?(+t.total||0):0;renderAll();});
-  db.ref('discounts').on('value',s=>{discountsCache=s.val()||{};if(activeTab==='config')renderConfig();});
-  db.ref('users').on('value',s=>{usersCache=s.val()||{};renderConfig();});
-  db.ref('cortes').on('value',s=>{cortesCache=s.val()||{};if(activeTab==='reportes')renderReportes();});
-  db.ref('menu').on('value',s=>{
+  on('settings/fondoByDate',s=>{fondoByDate=s.val()||{};const t=fondoByDate[todayStr()];cashFloatCache=t?(+t.total||0):0;renderAll();});
+  on('discounts',s=>{discountsCache=s.val()||{};if(activeTab==='config')renderConfig();});
+  on('users',s=>{usersCache=s.val()||{};renderConfig();});
+  on('cortes',s=>{cortesCache=s.val()||{};if(activeTab==='reportes')renderReportes();});
+  on('menu',s=>{
     const fb=s.val();
     if(fb&&typeof fb==='object'&&Object.keys(fb).length){
       const m={};
@@ -1961,6 +2194,7 @@ function setupListeners(){
     }else{
       MENU_DATA=JSON.parse(JSON.stringify(DEFAULT_MENU));
     }
+    menuLoaded=true;
     menuDraft=null;
     renderAll();
   });
@@ -2029,9 +2263,7 @@ window.downloadClientes=function(){
   document.body.removeChild(a);setTimeout(()=>URL.revokeObjectURL(url),1000);
   showToast('Descargando clientes ('+gran+')');
 };
-if(typeof db!=='undefined'&&db){
-  setupListeners();
-}else{
+if(typeof db==='undefined'||!db){
   showToast('⚠️ No se pudo conectar con Firebase (revisa tu internet)');
   console.warn('Firebase no inicializado: revisa la conexión a internet o el bloque firebaseConfig en este archivo.');
 }
