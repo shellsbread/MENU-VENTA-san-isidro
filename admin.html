@@ -32,6 +32,30 @@
   // App secundaria de Firebase: crea cuentas de empleados o verifica la contraseña
   // del dueño (paso de autorización) SIN cerrar la sesión de quien está usando el panel.
   const auth2 = firebase.initializeApp(firebaseConfig, 'Secondary').auth();
+
+  // Ninguna escritura a Firebase debe fallar en silencio. Si las reglas de la base
+  // rechazan un guardado, Firebase primero muestra el cambio en pantalla y luego lo
+  // revierte (parece que "se guardó y después se borró"). Aquí avisamos del error.
+  function fbErr(e,where){
+    console.error('Firebase: no se pudo guardar en '+(where||'?'),e);
+    const denied=e&&(String(e.code||'').toUpperCase().indexOf('PERMISSION')>=0||/permission/i.test(e.message||''));
+    const msg=denied?'⚠️ Firebase rechazó el guardado (permiso denegado). Revisa las reglas de la base de datos.':'⚠️ No se pudo guardar en Firebase. Revisa tu internet.';
+    const t=document.getElementById('toast');
+    if(t){t.textContent=msg;t.classList.add('show');clearTimeout(window.__fbErrT);window.__fbErrT=setTimeout(()=>t.classList.remove('show'),6000);}
+  }
+  (function(){
+    const R=firebase.database&&firebase.database.Reference&&firebase.database.Reference.prototype;
+    if(!R)return;
+    ['set','update','remove','transaction'].forEach(function(m){
+      const orig=R[m];if(typeof orig!=='function')return;
+      R[m]=function(){
+        const p=orig.apply(this,arguments);
+        const path=this.toString().replace(firebaseConfig.databaseURL,'');
+        if(p&&typeof p.catch==='function')p.catch(function(e){fbErr(e,path);});
+        return p;
+      };
+    });
+  })();
 </script>
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700&family=Poppins:wght@400;500;600&display=swap');
@@ -363,7 +387,7 @@ tr.low td{background:rgba(239,68,68,.08)}
           <button class="btn btn-gold" onclick="saveMenu()"><i class="fas fa-floppy-disk"></i> Guardar cambios</button>
         </div>
       </div>
-      <p class="text-white/40 text-sm mb-4">Los cambios se reflejan en el <b>POS de cocina</b> y en el <b>menú del cliente</b>. Acuérdate de dar <b>Guardar cambios</b>.</p>
+      <p class="text-white/40 text-sm mb-4">Cada platillo que agregas, editas o eliminas <b>se guarda al instante</b> en Firebase y se refleja en el <b>POS de cocina</b> y en el <b>menú del cliente</b>. <span id="menu-status" class="text-white/60"></span></p>
       <div id="menu-cat-tabs" class="flex gap-1 flex-wrap mb-3"></div>
       <div class="flex justify-end mb-2"><button class="btn btn-ghost" onclick="openMenuItem(-1)"><i class="fas fa-plus"></i> Agregar platillo</button></div>
       <div id="menu-items"></div>
@@ -769,7 +793,10 @@ function discLabel(d){
 }
 const lineTotal=i=>Math.max(0,(+i.price||0)*(+i.qty||0)+extrasSum(i)-lineDiscount(i));
 const orderTotal=items=>(items||[]).reduce((s,i)=>s+lineTotal(i),0);
-const ea=s=>(s||'').toString().replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+// esc: texto seguro para meter en HTML (nombres, notas, etc. que escriben clientes/empleados).
+const esc=s=>(s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+// ea: texto seguro dentro de '...' en un onclick="..." (primero JS, luego HTML).
+const ea=s=>(s||'').toString().replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/\r?\n/g,' ').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 const slugify=s=>(s||'').toString().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]/g,'-');
 const sizeName=s=>s.label.split('$')[0].trim();
 function shortSize(sn){const l=(sn||'').toLowerCase();
@@ -814,10 +841,15 @@ auth.onAuthStateChanged(function(fbUser){
     db.ref('users/'+fbUser.uid).once('value').then(function(snap){
       const prof=snap.val();
       currentUser=(prof&&prof.role)?{uid:fbUser.uid,user:prof.user||fbUser.email,name:prof.name||prof.user,role:prof.role}:null;
+      if(currentUser)startListeners(); else auth.signOut();
       applySession();
+    }).catch(function(e){
+      console.error('No se pudo leer el perfil del usuario',e);
+      showToast('⚠️ No se pudo leer tu perfil en Firebase. Revisa tu internet.');
     });
   }else{
     currentUser=null;
+    stopListeners();
     applySession();
   }
 });
@@ -834,12 +866,13 @@ window.doAppLogin=function(){
     currentUser={uid:snap.ref.key,user:prof.user||u,name:prof.name||prof.user||u,role:prof.role};
     document.getElementById('app-login-err').classList.add('hidden');
     document.getElementById('app-user').value='';document.getElementById('app-pass').value='';
+    startListeners();
     applySession();
   }).catch(function(){
     document.getElementById('app-login-err').classList.remove('hidden');
   });
 };
-window.appLogout=function(){currentUser=null;auth.signOut();activeTab='cocina';applySession();};
+window.appLogout=function(){currentUser=null;stopListeners();auth.signOut();activeTab='cocina';applySession();};
 function applySession(){
   const logged=!!currentUser;
   document.getElementById('loginScreen').classList.toggle('hidden',logged);
@@ -910,9 +943,9 @@ function renderConfig(){
   const list=document.getElementById('cfg-list');if(!list)return;
   const ownerEntry=Object.values(usersCache).find(v=>v&&v.role==='owner');
   const us=Object.entries(usersCache).filter(([,v])=>v&&v.role!=='owner');
-  list.innerHTML = `<div class="flex items-center justify-between py-2 border-b border-white/10"><div><p class="text-sm font-medium">${ownerEntry?(ownerEntry.name||ownerEntry.user):'Dueño'} <span class="tag" style="background:rgba(245,196,0,.15);color:#F5C400">Dueño</span></p><p class="text-xs text-white/40">usuario: ${ownerEntry?ownerEntry.user:'—'}</p></div></div>` +
+  list.innerHTML = `<div class="flex items-center justify-between py-2 border-b border-white/10"><div><p class="text-sm font-medium">${esc(ownerEntry?(ownerEntry.name||ownerEntry.user):'Dueño')} <span class="tag" style="background:rgba(245,196,0,.15);color:#F5C400">Dueño</span></p><p class="text-xs text-white/40">usuario: ${esc(ownerEntry?ownerEntry.user:'—')}</p></div></div>` +
    (us.length?us.map(([uidKey,u])=>`<div class="flex items-center justify-between py-2 border-b border-white/5">
-      <div><p class="text-sm font-medium">${u.name||u.user}</p><p class="text-xs text-white/40">usuario: ${u.user}</p></div>
+      <div><p class="text-sm font-medium">${esc(u.name||u.user)}</p><p class="text-xs text-white/40">usuario: ${esc(u.user)}</p></div>
       <button class="btn btn-ghost" style="padding:.3rem .55rem" onclick="delUser('${ea(uidKey)}')" title="Quitar acceso"><i class="fas fa-trash"></i></button>
     </div>`).join(''):'<p class="text-white/30 text-sm py-3 text-center">Sin empleados aún.</p>');
   renderMenuEditor();
@@ -938,16 +971,47 @@ function renderDiscounts(){
   const list=document.getElementById('disc-list');if(!list)return;
   const ds=Object.values(discountsCache).filter(Boolean);
   list.innerHTML=ds.length?ds.map(d=>`<div class="flex items-center justify-between py-2 border-b border-white/5">
-    <div><span class="font-medium text-sm">${d.label||discLabel(d)}</span> <span class="tag" style="background:rgba(245,196,0,.15);color:#F5C400">${d.type==='pct'?d.value+'%':d.type==='monto'?money(d.value):d.type}</span></div>
-    <button class="btn btn-ghost" style="padding:.3rem .55rem" onclick="delDiscount('${d.id}')" title="Eliminar"><i class="fas fa-trash"></i></button>
+    <div><span class="font-medium text-sm">${esc(d.label||discLabel(d))}</span> <span class="tag" style="background:rgba(245,196,0,.15);color:#F5C400">${d.type==='pct'?d.value+'%':d.type==='monto'?money(d.value):d.type}</span></div>
+    <button class="btn btn-ghost" style="padding:.3rem .55rem" onclick="delDiscount('${ea(d.id)}')" title="Eliminar"><i class="fas fa-trash"></i></button>
   </div>`).join(''):'<p class="text-white/30 text-sm py-3 text-center">Sin promos aún.</p>';
 }
 
 /* ============ Editor de menú (Config, solo dueño) ============ */
-let menuDraft=null, menuCat=null, menuEditIdx=null;
+// menuDraft = copia de trabajo del menú. Cada cambio se guarda de inmediato en Firebase
+// (persistMenu). Mientras un guardado está en curso (menuSaving) no dejamos que un
+// snapshot entrante borre la copia de trabajo.
+let menuDraft=null, menuCat=null, menuEditIdx=null, menuEditName=null, menuSaving=false;
 function ensureDraft(){
   if(!menuDraft)menuDraft=JSON.parse(JSON.stringify(MENU_DATA));
   if(!menuCat||!menuDraft[menuCat])menuCat=Object.keys(menuDraft)[0];
+}
+// Limpia el menú para Firebase (sin undefined/NaN, que Firebase rechaza).
+function cleanMenu(m){
+  const out={};
+  Object.keys(m||{}).forEach(k=>{
+    out[k]=(m[k]||[]).filter(Boolean).map(it=>{
+      const o={name:String(it.name||'').trim(),price:+it.price||0,desc:String(it.desc||'')};
+      if(it.sizes&&it.sizes.length)o.sizes=it.sizes.map(z=>({label:String(z.label||''),price:+z.price||0}));
+      return o;
+    });
+  });
+  return out;
+}
+function setMenuStatus(t){const el=document.getElementById('menu-status');if(el)el.textContent=t||'';}
+// Guarda el menú completo y espera la confirmación del servidor.
+// Si Firebase lo rechaza, se avisa y se vuelve al último menú confirmado.
+function persistMenu(okMsg){
+  ensureDraft();
+  const data=cleanMenu(menuDraft);
+  menuSaving=true;setMenuStatus('Guardando…');
+  return db.ref('menu').set(data).then(()=>{
+    menuSaving=false;setMenuStatus('✓ Guardado en Firebase');
+    showToast(okMsg||'Menú guardado ✓');
+  }).catch(e=>{
+    menuSaving=false;setMenuStatus('✗ No se guardó');
+    menuDraft=null;renderMenuEditor();   // vuelve a lo que realmente hay en Firebase
+    throw e;                              // fbErr (arriba) muestra el aviso
+  }).catch(()=>{});
 }
 function renderMenuEditor(){
   if(!document.getElementById('menu-items'))return;
@@ -959,7 +1023,7 @@ function renderMenuEditor(){
     const price=it.sizes&&it.sizes.length?('desde '+money(it.sizes[0].price)):money(it.price);
     const sz=it.sizes&&it.sizes.length?' · '+it.sizes.map(z=>sizeName(z)).join('/'):'';
     return `<div class="flex items-center justify-between gap-3 py-2 border-b border-white/5">
-      <div class="flex-1 min-w-0"><p class="text-sm font-medium">${it.name}</p><p class="text-xs text-white/40 truncate">${price}${sz}${it.desc?' — '+it.desc:''}</p></div>
+      <div class="flex-1 min-w-0"><p class="text-sm font-medium">${esc(it.name)}</p><p class="text-xs text-white/40 truncate">${price}${esc(sz)}${it.desc?' — '+esc(it.desc):''}</p></div>
       <div class="flex gap-1 flex-shrink-0">
         <button class="btn btn-ghost" style="padding:.3rem .55rem" onclick="openMenuItem(${idx})" title="Editar"><i class="fas fa-pen"></i></button>
         <button class="btn btn-ghost" style="padding:.3rem .55rem" onclick="delMenuItem(${idx})" title="Eliminar"><i class="fas fa-trash"></i></button>
@@ -970,6 +1034,8 @@ window.menuSetCat=function(c){menuCat=c;renderMenuEditor();};
 window.openMenuItem=function(idx){
   ensureDraft(); menuEditIdx=idx;
   const it=idx>=0?menuDraft[menuCat][idx]:{name:'',price:'',desc:'',sizes:null};
+  if(!it)return;
+  menuEditName=idx>=0?it.name:null;
   document.getElementById('mi-title').textContent=(idx>=0?'Editar':'Nuevo')+' platillo · '+(SECTION_TITLES[menuCat]||menuCat);
   document.getElementById('mi-name').value=it.name||'';
   document.getElementById('mi-desc').value=it.desc||'';
@@ -1012,24 +1078,29 @@ window.saveMenuItem=function(){
     if(item.price<=0){showToast('Pon el precio');return;}
   }
   ensureDraft();
-  if(menuEditIdx>=0)menuDraft[menuCat][menuEditIdx]=item;
-  else{menuDraft[menuCat]=menuDraft[menuCat]||[];menuDraft[menuCat].push(item);}
-  closeModal('menuItemModal');renderMenuEditor();showToast('Platillo listo (recuerda Guardar cambios)');
+  const list=menuDraft[menuCat]=menuDraft[menuCat]||[];
+  // Si el menú se recargó mientras el modal estaba abierto, ubica el platillo por su nombre.
+  let idx=menuEditIdx;
+  if(idx>=0&&(!list[idx]||list[idx].name!==menuEditName))idx=list.findIndex(x=>x&&x.name===menuEditName);
+  const dup=list.findIndex(x=>x&&norm(x.name)===norm(name));
+  if(dup>=0&&dup!==idx){showToast('Ya existe un platillo con ese nombre en esta categoría');return;}
+  if(idx>=0)list[idx]=item; else list.push(item);
+  closeModal('menuItemModal');renderMenuEditor();
+  persistMenu(idx>=0?'Platillo actualizado ✓':'Platillo agregado ✓');
 };
 window.delMenuItem=function(idx){
-  if(!confirm('¿Eliminar este platillo del menú?'))return;
-  ensureDraft();menuDraft[menuCat].splice(idx,1);renderMenuEditor();showToast('Eliminado (recuerda Guardar cambios)');
-};
-window.saveMenu=function(){
   ensureDraft();
-  db.ref('menu').set(menuDraft);
-  showToast('Menú guardado ✓ (POS y cliente actualizados)');
+  const it=(menuDraft[menuCat]||[])[idx];if(!it)return;
+  if(!confirm('¿Eliminar "'+it.name+'" del menú?'))return;
+  menuDraft[menuCat].splice(idx,1);renderMenuEditor();
+  persistMenu('Platillo eliminado ✓');
 };
+window.saveMenu=function(){persistMenu('Menú guardado ✓ (POS y cliente actualizados)');};
 window.restoreMenu=function(){
-  if(!confirm('¿Restaurar el menú original? Se perderán tus cambios guardados.'))return;
+  if(!confirm('¿Restaurar el menú original? Se perderán todos los platillos y precios que hayas cambiado.'))return;
   menuDraft=JSON.parse(JSON.stringify(DEFAULT_MENU));
-  db.ref('menu').remove();
-  renderMenuEditor();showToast('Menú restaurado al original');
+  renderMenuEditor();
+  persistMenu('Menú restaurado al original');
 };
 
 /* ============ Tabs ============ */
@@ -1067,18 +1138,18 @@ function renderCocina(){
   const grid=document.getElementById('cocina-grid');
   document.getElementById('cocina-empty').classList.toggle('hidden',orders.length>0);
   grid.innerHTML=orders.map(o=>{
-    const itemsHtml=o.items.map(i=>`<div class="py-1 border-b border-white/5"><div class="flex justify-between"><span><span class="gold font-bold">${i.qty}×</span> ${i.name}${i.size?` <span class="text-white/40">(${i.size})</span>`:''}</span></div>${i.note?`<div class="text-yellow-200/90 text-xs pl-4"><i class="fas fa-angle-right"></i> ${i.note}</div>`:''}${(i.extras||[]).map(e=>`<div class="text-green-300/90 text-xs pl-4"><i class="fas fa-plus"></i> ${e.name}</div>`).join('')}${i.discount&&i.discount.type?`<div class="text-orange-300 text-xs pl-4"><i class="fas fa-percent"></i> ${discLabel(i.discount)}</div>`:''}</div>`).join('');
+    const itemsHtml=(o.items||[]).filter(Boolean).map(i=>`<div class="py-1 border-b border-white/5"><div class="flex justify-between"><span><span class="gold font-bold">${esc(i.qty)}×</span> ${esc(i.name)}${i.size?` <span class="text-white/40">(${esc(i.size)})</span>`:''}</span></div>${i.note?`<div class="text-yellow-200/90 text-xs pl-4"><i class="fas fa-angle-right"></i> ${esc(i.note)}</div>`:''}${(i.extras||[]).map(e=>`<div class="text-green-300/90 text-xs pl-4"><i class="fas fa-plus"></i> ${esc(e.name)}</div>`).join('')}${i.discount&&i.discount.type?`<div class="text-orange-300 text-xs pl-4"><i class="fas fa-percent"></i> ${esc(discLabel(i.discount))}</div>`:''}</div>`).join('');
     const next=o.status==='nuevo'?`<button class="btn btn-gold flex-1" onclick="setStatus(${o.id},'preparando')"><i class="fas fa-fire"></i> Preparar</button>`
       :o.status==='preparando'?`<button class="btn btn-green flex-1" onclick="setStatus(${o.id},'listo')"><i class="fas fa-check"></i> Marcar listo</button>`
       :`<span class="btn flex-1" style="background:rgba(34,197,94,.15);color:#86efac;cursor:default"><i class="fas fa-bell"></i> Listo · esperando caja</span>`;
     return `<div class="card p-4 ${o.status==='nuevo'?'pulse':''}" style="${o.status==='nuevo'?'border-color:rgba(239,68,68,.5)':''}">
       <div class="flex items-center justify-between mb-2">
-        <span class="font-bold text-lg">${o.table||'Sin mesa'}</span>
-        <span class="tag tag-${o.status}">${o.status}</span>
+        <span class="font-bold text-lg">${esc(o.table||'Sin mesa')}</span>
+        <span class="tag tag-${esc(o.status)}">${esc(o.status)}</span>
       </div>
       <p class="text-white/40 text-xs mb-3"><i class="far fa-clock"></i> ${elapsed(o.createdAt)} · #${String(o.id).slice(-4)}</p>
       <div class="text-sm mb-3">${itemsHtml}</div>
-      ${o.notes?`<p class="text-xs bg-yellow-500/10 text-yellow-200 rounded-lg p-2 mb-3"><i class="fas fa-note-sticky"></i> ${o.notes}</p>`:''}
+      ${o.notes?`<p class="text-xs bg-yellow-500/10 text-yellow-200 rounded-lg p-2 mb-3"><i class="fas fa-note-sticky"></i> ${esc(o.notes)}</p>`:''}
       <p class="text-right gold font-bold mb-3">${money(o.total)}</p>
       <div class="flex gap-2">${next}<button class="btn btn-ghost" onclick="openPOSedit(${o.id})" title="Editar comanda"><i class="fas fa-pen"></i></button><button class="btn btn-ghost" onclick="setStatus(${o.id},'cancelado')" title="Cancelar"><i class="fas fa-xmark"></i></button></div>
     </div>`;
@@ -1129,7 +1200,7 @@ function deductInventory(order){
   });
   Object.keys(deduct).forEach(invId=>{
     const inv=invCache[invId];
-    if(inv){const ns=Math.max(0,(+inv.stock||0)-deduct[invId]);db.ref('inventory/'+invId+'/stock').set(ns);}
+    if(inv){const n=deduct[invId];db.ref('inventory/'+invId+'/stock').transaction(cur=>Math.max(0,(+cur||0)-n));}
   });
 }
 function restoreInventory(order){
@@ -1145,7 +1216,7 @@ function restoreInventory(order){
   });
   Object.keys(add).forEach(invId=>{
     const inv=invCache[invId];
-    if(inv){const ns=(+inv.stock||0)+add[invId];db.ref('inventory/'+invId+'/stock').set(ns);}
+    if(inv){const n=add[invId];db.ref('inventory/'+invId+'/stock').transaction(cur=>(+cur||0)+n);}
   });
 }
 function renderCaja(){
@@ -1156,10 +1227,10 @@ function renderCaja(){
     return `
     <div class="card p-4">
       <div class="flex items-center justify-between mb-2">
-        <span class="font-bold">${o.table||'Sin mesa'}</span><span class="tag tag-${o.status}">${o.status}</span>
+        <span class="font-bold">${esc(o.table||'Sin mesa')}</span><span class="tag tag-${esc(o.status)}">${esc(o.status)}</span>
       </div>
-      <p class="text-white/40 text-xs mb-2">#${String(o.id).slice(-4)} · ${o.items.reduce((s,i)=>s+i.qty,0)} art.${o.phone?` · <i class="fas fa-phone"></i> ${o.phone}`:''}</p>
-      <div class="text-xs text-white/60 mb-3">${o.items.map(i=>i.qty+'× '+itemLabel(i)+((+i.paidQty||0)>0?' ('+(+i.paidQty||0)+' pagadas)':'')+(i.note?' ('+i.note+')':'')+((i.extras||[]).length?' +'+i.extras.map(e=>e.name).join(', +'):'')+(i.discount&&i.discount.type?' ['+discLabel(i.discount)+']':'')).join(', ')}</div>
+      <p class="text-white/40 text-xs mb-2">#${String(o.id).slice(-4)} · ${(o.items||[]).reduce((s,i)=>s+(+(i&&i.qty)||0),0)} art.${o.phone?` · <i class="fas fa-phone"></i> ${esc(o.phone)}`:''}</p>
+      <div class="text-xs text-white/60 mb-3">${esc((o.items||[]).filter(Boolean).map(i=>i.qty+'× '+itemLabel(i)+((+i.paidQty||0)>0?' ('+(+i.paidQty||0)+' pagadas)':'')+(i.note?' ('+i.note+')':'')+((i.extras||[]).length?' +'+i.extras.map(e=>e.name).join(', +'):'')+(i.discount&&i.discount.type?' ['+discLabel(i.discount)+']':'')).join(', '))}</div>
       ${partial?`<div class="text-xs mb-2 flex justify-between"><span class="text-green-400">Pagado ${money(paid)}</span><span class="gold font-semibold">Restante ${money(bal)}</span></div>`:''}
       <div class="flex items-center justify-between mb-2">
         <span class="gold font-bold text-xl">${money(o.total)}</span>
@@ -1227,9 +1298,9 @@ function renderSplitItems(o){
   const cont=document.getElementById('split-items');
   cont.innerHTML=(o.items||[]).map((it,idx)=>{
     const rem=lineRemaining(it);
-    if(rem<=0)return `<div class="flex items-center justify-between text-xs text-white/30 line-through"><span>${itemLabel(it)}</span><span>pagado</span></div>`;
+    if(rem<=0)return `<div class="flex items-center justify-between text-xs text-white/30 line-through"><span>${esc(itemLabel(it))}</span><span>pagado</span></div>`;
     return `<div class="flex items-center justify-between gap-2 text-xs">
-      <span class="flex-1 truncate">${itemLabel(it)} <span class="text-white/40">(${money(lineUnit(it))} c/u · quedan ${rem})</span></span>
+      <span class="flex-1 truncate">${esc(itemLabel(it))} <span class="text-white/40">(${money(lineUnit(it))} c/u · quedan ${rem})</span></span>
       <input class="inp split-qty" style="width:56px;padding:.25rem .4rem" type="number" min="0" max="${rem}" step="1" value="0" data-idx="${idx}" data-unit="${lineUnit(it)}" oninput="onSplitQty(this,${rem})">
     </div>`;
   }).join('')||'<p class="text-white/40 text-xs">Sin platillos.</p>';
@@ -1451,7 +1522,7 @@ async function shareTicketDoc(o){
 }
 window.shareTicket=function(id){const o=ordersCache[id];if(!o)return;shareTicketDoc(o);};
 function ticketHTML(o){
-  const rows=(o.items||[]).map(i=>`<tr><td>${i.qty}x ${itemLabel(i)}${i.note?'<br><span style="font-size:10px">• '+i.note+'</span>':''}${(i.extras||[]).map(e=>'<br><span style="font-size:10px">+ '+e.name+' '+money(e.price)+'</span>').join('')}${i.discount&&i.discount.type?'<br><span style="font-size:10px">'+discLabel(i.discount)+' -'+money(lineDiscount(i))+'</span>':''}</td><td style="text-align:right;vertical-align:top">${money(lineTotal(i))}</td></tr>`).join('');
+  const rows=(o.items||[]).filter(Boolean).map(i=>`<tr><td>${esc(i.qty)}x ${esc(itemLabel(i))}${i.note?'<br><span style="font-size:10px">• '+esc(i.note)+'</span>':''}${(i.extras||[]).map(e=>'<br><span style="font-size:10px">+ '+esc(e.name)+' '+money(e.price)+'</span>').join('')}${i.discount&&i.discount.type?'<br><span style="font-size:10px">'+discLabel(i.discount)+' -'+money(lineDiscount(i))+'</span>':''}</td><td style="text-align:right;vertical-align:top">${money(lineTotal(i))}</td></tr>`).join('');
   const efe=o.paymentMethod==='efectivo'&&(+o.paidCash)?`<div class="row"><span>Efectivo</span><span>${money(o.paidCash)}</span></div><div class="row"><span>Cambio</span><span>${money(o.paidChange||0)}</span></div>`:'';
   const qrHtml=TK.qr?`<img src="${TK.qr}" style="width:26mm;height:26mm">`:`<img src="qrred.png" style="width:26mm;height:26mm" onerror="this.style.display='none'">`;
   const logoSrc=TK.logoBW?TK.logoBW.url:'logtiket.png';
@@ -1472,7 +1543,7 @@ function ticketHTML(o){
     <p>Tel: ${BIZ.tel}</p>
     <div class="hr"></div>
     <p style="text-align:left">Ticket #${String(o.id).slice(-4)} &nbsp;·&nbsp; ${fmtDateTime(o.paidAt||o.createdAt)}</p>
-    <p style="text-align:left">Cliente: ${o.table||'Público en general'}</p>
+    <p style="text-align:left">Cliente: ${esc(o.table||'Público en general')}</p>
     <div class="hr"></div>
     <table>${rows}</table>
     <div class="hr"></div>
@@ -1481,7 +1552,7 @@ function ticketHTML(o){
     ${efe}
     <div class="hr"></div>
     <p>*Precios incluyen impuestos*</p>
-    <p>Cajero: ${o.paidBy||userLabel()||'—'}</p>
+    <p>Cajero: ${esc(o.paidBy||userLabel()||'—')}</p>
     <p style="font-weight:bold">¡Gracias por su compra!</p>
     <div style="text-align:center;margin-top:6px">${qrHtml}</div>
   </body></html>`;
@@ -1509,7 +1580,7 @@ window.openPOS=function(){
 window.openPOSedit=function(id){
   const o=ordersCache[id]; if(!o)return;
   posReset(); posEditId=id;
-  posCart=(o.items||[]).map(i=>({name:i.name,price:+i.price,size:i.size||'',qty:i.qty,note:i.note||'',extras:(i.extras||[]).map(e=>({name:e.name,price:+e.price||0})),discount:i.discount&&i.discount.type?{...i.discount}:null}));
+  posCart=(o.items||[]).map(i=>({name:i.name,price:+i.price,size:i.size||'',qty:i.qty,note:i.note||'',extras:(i.extras||[]).map(e=>({name:e.name,price:+e.price||0})),discount:i.discount&&i.discount.type?{...i.discount}:null,paidQty:+i.paidQty||0}));
   document.getElementById('pos-name').value=o.table||'';
   document.getElementById('pos-phone').value=o.phone||'';
   document.getElementById('pos-title').innerHTML='<i class="fas fa-pen gold"></i> Editar orden #'+String(id).slice(-4);
@@ -1566,7 +1637,7 @@ window.openExtras=function(idx){
 function renderExtrasCurrent(){
   const it=posCart[extraLine]; const cont=document.getElementById('extras-current');
   const ex=(it&&it.extras)||[];
-  cont.innerHTML=ex.length?('<p class="text-xs text-white/40 mb-1">Extras agregados:</p>'+ex.map((e,i)=>`<div class="flex items-center justify-between text-sm border-b border-white/5 py-1"><span>${e.name}</span><span class="gold">${money(e.price)} <button class="text-white/40 hover:text-red-400 ml-2" onclick="removeExtra(${i})">✕</button></span></div>`).join('')):'';
+  cont.innerHTML=ex.length?('<p class="text-xs text-white/40 mb-1">Extras agregados:</p>'+ex.map((e,i)=>`<div class="flex items-center justify-between text-sm border-b border-white/5 py-1"><span>${esc(e.name)}</span><span class="gold">${money(e.price)} <button class="text-white/40 hover:text-red-400 ml-2" onclick="removeExtra(${i})">✕</button></span></div>`).join('')):'';
 }
 window.addExtra=function(){
   const it=posCart[extraLine]; if(!it)return;
@@ -1590,7 +1661,7 @@ window.openDiscount=function(idx){
   descLine=idx; const it=posCart[idx]; if(!it)return;
   document.getElementById('desc-title').textContent='Descuento · '+itemLabel(it);
   const presets=Object.values(discountsCache).filter(Boolean);
-  document.getElementById('desc-presets').innerHTML=presets.length?presets.map((d,i)=>`<button class="size-btn" onclick="applyPresetDiscount(${i})">${d.label||discLabel(d)}</button>`).join(''):'<span class="text-white/30 text-sm">Sin promos guardadas (créalas en Config).</span>';
+  document.getElementById('desc-presets').innerHTML=presets.length?presets.map((d,i)=>`<button class="size-btn" onclick="applyPresetDiscount(${i})">${esc(d.label||discLabel(d))}</button>`).join(''):'<span class="text-white/30 text-sm">Sin promos guardadas (créalas en Config).</span>';
   document.getElementById('desc-type').value='pct';document.getElementById('desc-value').value='';descToggleVal();
   renderDiscCurrent();
   openModal('descModal');
@@ -1618,7 +1689,7 @@ function renderDiscCurrent(){
 
 function renderPOS(){
   document.getElementById('pos-cat-tabs').innerHTML=Object.keys(MENU_DATA).map(c=>
-    `<button class="tab-btn ${c===posCat?'active':''}" onclick="posSetCat('${c}')">${SECTION_TITLES[c]}</button>`).join('');
+    `<button class="tab-btn ${c===posCat?'active':''}" onclick="posSetCat('${ea(c)}')">${esc(SECTION_TITLES[c]||c)}</button>`).join('');
   const q=norm((document.getElementById('pos-search')||{}).value||'');
   let list;
   if(q){ list=[]; Object.keys(MENU_DATA).forEach(c=>(MENU_DATA[c]||[]).forEach(it=>{if(norm(it.name).includes(q))list.push({it,cat:c});})); }
@@ -1636,20 +1707,20 @@ function renderPOS(){
       `<input type="number" min="0" step="1" inputmode="numeric" class="inp text-center" style="width:3.2rem;padding:.25rem .1rem" value="${qty||''}" placeholder="0" onfocus="this.select()" onclick="event.stopPropagation()" onchange="posSetQty('${ea(it.name)}',${sel.price},'${ea(sel.size||'')}',this.value)">`+
       `<button class="qty-btn bg-[#F5C400] text-black w-7 h-7 rounded-full font-bold" onclick="posAdd('${ea(it.name)}',${sel.price},'${ea(sel.size||'')}')">+</button>`+
       `</div>`;
-    return `<div class="flex justify-between items-center gap-3 py-2 border-b border-white/10"><div class="flex-1 min-w-0">${catTag}<p class="text-sm font-medium">${it.name}${badge}</p><p class="text-[#F5C400] text-xs" id="pos-price-${slug}">$${sel.price}</p>${sizes}</div>${ctrl}</div>`;
-  }).join(''):'<p class="text-white/30 text-sm text-center py-8">Sin resultados para "'+q+'"</p>';
+    return `<div class="flex justify-between items-center gap-3 py-2 border-b border-white/10"><div class="flex-1 min-w-0">${catTag}<p class="text-sm font-medium">${esc(it.name)}${badge}</p><p class="text-[#F5C400] text-xs" id="pos-price-${slug}">$${sel.price}</p>${sizes}</div>${ctrl}</div>`;
+  }).join(''):'<p class="text-white/30 text-sm text-center py-8">Sin resultados para "'+esc(q)+'"</p>';
   const tk=document.getElementById('pos-ticket');
   if(!posCart.length){tk.innerHTML='<p class="text-white/30 text-sm text-center py-6">Sin productos aún</p>';}
   else tk.innerHTML=posCart.map((i,idx)=>`<div class="border-b border-white/5 py-1.5">
       <div class="flex items-center gap-2 text-sm">
         <input type="number" min="0" step="1" inputmode="numeric" class="inp text-center" style="width:2.7rem;padding:.15rem .1rem;font-size:.75rem" value="${i.qty}" onfocus="this.select()" onchange="posSetQtyIdx(${idx},this.value)">
-        <span class="flex-1 min-w-0 truncate">× ${itemLabel(i)}</span>
+        <span class="flex-1 min-w-0 truncate">× ${esc(itemLabel(i))}</span>
         <span class="gold">${money(lineTotal(i))}</span>
         <button class="text-white/40 hover:text-red-400 ml-1" onclick="posRemove('${ea(i.name)}','${ea(i.size||'')}')">✕</button>
       </div>
-      ${(i.extras||[]).map(e=>`<div class="text-xs text-green-300/80 pl-2">+ ${e.name} · ${money(e.price)}</div>`).join('')}
+      ${(i.extras||[]).map(e=>`<div class="text-xs text-green-300/80 pl-2">+ ${esc(e.name)} · ${money(e.price)}</div>`).join('')}
       ${i.discount&&i.discount.type?`<div class="text-xs text-orange-300 pl-2">${discLabel(i.discount)} · −${money(lineDiscount(i))}</div>`:''}
-      <input class="inp mt-1" style="padding:.25rem .5rem;font-size:.72rem" value="${(i.note||'').replace(/"/g,'&quot;')}" placeholder="Nota (ej. sin cebolla)" oninput="posSetNote(${idx},this.value)">
+      <input class="inp mt-1" style="padding:.25rem .5rem;font-size:.72rem" value="${esc(i.note)}" placeholder="Nota (ej. sin cebolla)" oninput="posSetNote(${idx},this.value)">
       <div class="flex gap-3 mt-1">
         <button class="text-[#F5C400] text-xs hover:underline" onclick="openExtras(${idx})"><i class="fas fa-plus-circle"></i> Extras</button>
         <button class="text-orange-300 text-xs hover:underline" onclick="openDiscount(${idx})"><i class="fas fa-percent"></i> Descuento</button>
@@ -1663,13 +1734,14 @@ window.posSend=function(){
   if(!name){showToast('Escribe el nombre');posValidate();return;}
   const phone=document.getElementById('pos-phone').value.trim();
   if(!phone){showToast('Escribe el teléfono');posValidate();return;}
-  const items=posCart.map(i=>{const o={name:i.name,price:+i.price,size:i.size||'',qty:i.qty,note:i.note||'',extras:(i.extras||[]).map(e=>({name:e.name,price:+e.price||0}))};if(i.discount&&i.discount.type)o.discount={label:i.discount.label||'',type:i.discount.type,value:+i.discount.value||0};return o;});
+  const items=posCart.map(i=>{const o={name:i.name,price:+i.price,size:i.size||'',qty:i.qty,note:i.note||'',extras:(i.extras||[]).map(e=>({name:e.name,price:+e.price||0}))};if(i.discount&&i.discount.type)o.discount={label:i.discount.label||'',type:i.discount.type,value:+i.discount.value||0};if(+i.paidQty>0)o.paidQty=Math.min(+i.paidQty,+i.qty||0);return o;});
   const total=orderTotal(items);
   const by=userLabel();
   // Modo edición: actualiza la orden existente (misma comanda).
   if(posEditId){
-    db.ref('orders/'+posEditId).update({items,total,table:name,phone,editadoPor:by});
-    closeModal('posModal');showToast('Orden actualizada ✓');posReset();return;
+    db.ref('orders/'+posEditId).update({items,total,table:name,phone,editadoPor:by})
+      .then(()=>{closeModal('posModal');showToast('Orden actualizada ✓');posReset();}).catch(()=>{});
+    return;
   }
   const id=Date.now();
   db.ref('orders').once('value').then(snap=>{
@@ -1694,9 +1766,9 @@ function renderInv(){
     const isLow=(+it.stock)<=(+it.min);if(isLow)low++;
     const v=(+it.stock)*(+it.cost||0);val+=v;
     return `<tr class="${isLow?'low':''} border-b border-white/5">
-      <td class="p-3 font-medium">${it.name} ${isLow?'<i class="fas fa-triangle-exclamation text-red-400 ml-1" title="Bajo stock"></i>':''}</td>
+      <td class="p-3 font-medium">${esc(it.name)} ${isLow?'<i class="fas fa-triangle-exclamation text-red-400 ml-1" title="Bajo stock"></i>':''}</td>
       <td class="p-3 text-right font-bold ${isLow?'text-red-400':''}">${it.stock}</td>
-      <td class="p-3 text-white/50">${it.unit||''}</td>
+      <td class="p-3 text-white/50">${esc(it.unit||'')}</td>
       <td class="p-3 text-right text-white/50">${it.min}</td>
       <td class="p-3 text-right">${money(it.cost||0)}</td>
       <td class="p-3 text-right gold">${money(v)}</td>
@@ -1749,15 +1821,14 @@ window.applyMove=function(){
   const id=+document.getElementById('move-id').value;const q=+document.getElementById('move-qty').value||0;
   if(q<=0){showToast('Cantidad inválida');return;}
   const it=invCache[id];if(!it)return;
-  let newStock;
-  if(moveMode==='in'){
-    newStock=(+it.stock)+q;
+  const isIn=moveMode==='in';
+  if(isIn){
     if(document.getElementById('move-expense').checked){
       const monto=q*(+it.cost||0);
       if(monto>0){const eid=uid();db.ref('expenses/'+eid).set({id:eid,concepto:'Compra: '+it.name+' ('+q+' '+(it.unit||'')+')',monto,categoria:'Insumos',fecha:todayStr()});}
     }
-  }else newStock=Math.max(0,(+it.stock)-q);
-  db.ref('inventory/'+id+'/stock').set(newStock);
+  }
+  db.ref('inventory/'+id+'/stock').transaction(cur=>isIn?(+cur||0)+q:Math.max(0,(+cur||0)-q));
   closeModal('moveModal');showToast('Stock actualizado');
 };
 
@@ -1774,7 +1845,7 @@ window.invSub=function(view){
 function recipeSummary(product,invById){
   const r=recipesCache[norm(product)];
   if(!r||!Array.isArray(r.items)||!r.items.length)return '<span class="text-white/30">Sin receta</span>';
-  return r.items.map(x=>{const iv=invById[x.invId];return iv?`${x.qty} ${iv.unit||''} ${iv.name}`:`${x.qty} (insumo eliminado)`;}).join(' · ');
+  return esc(r.items.map(x=>{const iv=invById[x.invId];return iv?`${x.qty} ${iv.unit||''} ${iv.name}`:`${x.qty} (insumo eliminado)`;}).join(' · '));
 }
 function renderRecetas(){
   const inv=getInv();const invById={};inv.forEach(i=>invById[i.id]=i);
@@ -1784,7 +1855,7 @@ function renderRecetas(){
       <h3 class="logo-font text-lg font-bold mb-3 gold">${SECTION_TITLES[cat]}</h3>
       <div class="space-y-1">
         ${MENU_DATA[cat].map(p=>`<div class="flex items-center justify-between gap-3 py-1.5 border-b border-white/5">
-          <div class="flex-1 min-w-0"><p class="text-sm">${p.name}</p><p class="text-xs text-white/40 truncate">${recipeSummary(p.name,invById)}</p></div>
+          <div class="flex-1 min-w-0"><p class="text-sm">${esc(p.name)}</p><p class="text-xs text-white/40 truncate">${recipeSummary(p.name,invById)}</p></div>
           <button class="btn btn-ghost flex-shrink-0" onclick="openReceta('${ea(p.name)}')"><i class="fas fa-pen"></i> Editar receta</button>
         </div>`).join('')}
       </div>
@@ -1802,7 +1873,7 @@ window.openReceta=function(product){
     cont.innerHTML='<p class="text-white/40 text-sm py-6 text-center">Primero agrega insumos en la pestaña <b>Insumos</b>.</p>';
   }else{
     cont.innerHTML=inv.map(it=>`<div class="flex items-center gap-3 py-1.5 border-b border-white/5">
-      <div class="flex-1 min-w-0"><p class="text-sm truncate">${it.name}</p><p class="text-xs text-white/40">Stock ${it.stock} ${it.unit||''}</p></div>
+      <div class="flex-1 min-w-0"><p class="text-sm truncate">${esc(it.name)}</p><p class="text-xs text-white/40">Stock ${esc(it.stock)} ${esc(it.unit||'')}</p></div>
       <input class="inp receta-inp" style="width:90px;padding:.35rem .5rem" type="number" step="any" min="0" data-inv="${it.id}" value="${qtyOf(it.id)}" placeholder="0">
       <span class="text-white/40 text-xs w-10 text-left">${it.unit||''}</span>
     </div>`).join('');
@@ -1819,7 +1890,11 @@ window.saveReceta=function(){
 };
 
 /* ============ COSTOS ============ */
+// Si hay costos tecleados sin guardar, no re-dibujamos la lista (el refresco de 30 s
+// y cada pedido nuevo borraban lo que se estaba escribiendo).
+let costosDirty=false;
 function renderCostos(){
+  if(costosDirty)return;
   const costs=getCosts();const cont=document.getElementById('costos-list');
   cont.innerHTML=Object.keys(MENU_DATA).map(cat=>`
     <div class="card p-4">
@@ -1829,16 +1904,17 @@ function renderCostos(){
           const cost=costs[p.name]??'';const margin=cost!==''?p.price-cost:null;
           const pct=cost!==''&&p.price?Math.round((margin/p.price)*100):null;
           return `<div class="flex items-center gap-3 py-1.5 border-b border-white/5">
-            <div class="flex-1 min-w-0"><p class="text-sm truncate">${p.name}</p>
+            <div class="flex-1 min-w-0"><p class="text-sm truncate">${esc(p.name)}</p>
               <p class="text-xs text-white/40">Precio ${money(p.price)} ${margin!==null?`· Margen <span class="${margin<0?'text-red-400':'text-green-400'}">${money(margin)} (${pct}%)</span>`:''}</p></div>
             <div class="flex items-center gap-1"><span class="text-white/40 text-sm">$</span>
-              <input class="inp cost-inp" style="width:80px;padding:.35rem .5rem" type="number" step="any" data-name="${p.name.replace(/"/g,'&quot;')}" value="${cost}" placeholder="costo" oninput="liveMargin(this,${p.price})"></div>
+              <input class="inp cost-inp" style="width:80px;padding:.35rem .5rem" type="number" step="any" data-name="${esc(p.name)}" value="${cost}" placeholder="costo" oninput="liveMargin(this,${p.price})"></div>
           </div>`;
         }).join('')}
       </div>
     </div>`).join('');
 }
 window.liveMargin=function(el,price){
+  costosDirty=true;
   const wrap=el.closest('.flex.items-center.gap-3').querySelector('.text-xs');
   const c=el.value===''?null:+el.value;
   if(c===null){wrap.innerHTML='Precio '+money(price);return;}
@@ -1846,8 +1922,8 @@ window.liveMargin=function(el,price){
   wrap.innerHTML=`Precio ${money(price)} · Margen <span class="${m<0?'text-red-400':'text-green-400'}">${money(m)} (${p}%)</span>`;
 };
 window.saveCosts=function(){
-  const arr=[];document.querySelectorAll('.cost-inp').forEach(i=>{if(i.value!=='')arr.push({name:i.dataset.name.replace(/&quot;/g,'"'),cost:+i.value});});
-  db.ref('productCosts').set(arr);showToast('Costos guardados ✓');
+  const arr=[];document.querySelectorAll('.cost-inp').forEach(i=>{if(i.value!=='')arr.push({name:i.dataset.name,cost:+i.value});});
+  db.ref('productCosts').set(arr).then(()=>{costosDirty=false;showToast('Costos guardados ✓');renderCostos();}).catch(()=>{});
 };
 
 /* ============ REPORTES ============ */
@@ -1931,7 +2007,7 @@ function renderReportes(){
   let cogs=0;const prod={};const met={efectivo:0,tarjeta:0,transferencia:0};
   pays.forEach(p=>{met[p.method]=(met[p.method]||0)+p.amount;});
   sales.forEach(o=>{
-    o.items.forEach(i=>{cogs+=(costs[i.name]||0)*i.qty;prod[i.name]=(prod[i.name]||0)+i.price*i.qty;});
+    (o.items||[]).filter(Boolean).forEach(i=>{cogs+=(costs[i.name]||0)*(+i.qty||0);prod[i.name]=(prod[i.name]||0)+lineTotal(i);});
   });
   const gastos=getExp().filter(e=>inRange(e.fecha,range)).reduce((s,e)=>s+ (+e.monto),0);
   const ganancia=ventas-cogs-gastos;
@@ -1949,13 +2025,13 @@ function renderReportes(){
   const caj={};pays.forEach(p=>{const k=p.by||'—';caj[k]=(caj[k]||0)+p.amount;});
   const cajArr=Object.entries(caj).sort((a,b)=>b[1]-a[1]);const maxc=cajArr.length?cajArr[0][1]:1;
   document.getElementById('rep-cajeros').innerHTML=cajArr.length?cajArr.map(([n,v])=>`
-    <div class="mb-2"><div class="flex justify-between text-sm mb-1"><span>${n}</span><span class="gold font-semibold">${money(v)}</span></div>
+    <div class="mb-2"><div class="flex justify-between text-sm mb-1"><span>${esc(n)}</span><span class="gold font-semibold">${money(v)}</span></div>
     <div class="h-1.5 bg-white/10 rounded-full"><div class="h-1.5 bg-gold rounded-full" style="width:${v/maxc*100}%"></div></div></div>`).join(''):'<p class="text-white/30 text-sm py-4 text-center">Sin ventas.</p>';
   // cortes de caja del periodo
   const cortes=Object.values(cortesCache).filter(Boolean).filter(x=>inRange(x.fecha||x.ts,range)).sort((a,b)=>(b.ts||'')<(a.ts||'')?-1:1);
   document.getElementById('rep-cortes').innerHTML=cortes.length?cortes.map(x=>`
     <div class="flex items-center justify-between text-sm border-b border-white/5 py-1.5">
-      <div><span class="font-medium">${fmtDateTime(x.ts)}</span> · <span class="text-white/60">${x.user||'—'}</span></div>
+      <div><span class="font-medium">${fmtDateTime(x.ts)}</span> · <span class="text-white/60">${esc(x.user||'—')}</span></div>
       <div class="text-right"><span class="gold font-semibold">${money(x.tot)}</span> <span class="text-white/40 text-xs">(cajón ${money(x.cajon)})</span></div>
     </div>`).join(''):'<p class="text-white/30 text-sm py-4 text-center">Sin cortes en este periodo.</p>';
   // archivo de tickets
@@ -1964,8 +2040,8 @@ function renderReportes(){
   document.getElementById('rep-tickets-empty').classList.toggle('hidden',tickets.length>0);
   document.getElementById('rep-tickets-body').innerHTML=tickets.map(o=>`<tr class="border-b border-white/5">
     <td class="p-2 text-white/60">${fmtDateTime(o.paidAt)}</td>
-    <td class="p-2 font-medium">${o.table||'—'}</td>
-    <td class="p-2 text-white/60">${o.paidBy||'—'}</td>
+    <td class="p-2 font-medium">${esc(o.table||'—')}</td>
+    <td class="p-2 text-white/60">${esc(o.paidBy||'—')}</td>
     <td class="p-2 text-right gold">${money(o.total)}</td>
     <td class="p-2 text-center"><div class="flex gap-1 justify-center">
       <button class="btn btn-ghost" style="padding:.25rem .5rem" onclick="shareTicket(${o.id})" title="PDF"><i class="fab fa-whatsapp text-green-400"></i></button>
@@ -1985,7 +2061,7 @@ function renderReportes(){
   const top=Object.entries(prod).sort((a,b)=>b[1]-a[1]).slice(0,8);
   const maxv=top.length?top[0][1]:1;
   document.getElementById('rep-top').innerHTML=top.length?top.map(([n,v])=>`
-    <div class="mb-2"><div class="flex justify-between text-sm mb-1"><span class="truncate pr-2">${n}</span><span class="gold font-semibold">${money(v)}</span></div>
+    <div class="mb-2"><div class="flex justify-between text-sm mb-1"><span class="truncate pr-2">${esc(n)}</span><span class="gold font-semibold">${money(v)}</span></div>
     <div class="h-1.5 bg-white/10 rounded-full"><div class="h-1.5 bg-gold rounded-full" style="width:${(v/maxv*100)}%"></div></div></div>`).join(''):'<p class="text-white/30 text-sm py-4 text-center">Sin ventas en este periodo.</p>';
   // métodos
   const totMet=met.efectivo+met.tarjeta+met.transferencia||1;
@@ -1998,8 +2074,8 @@ function renderReportes(){
   const exp=getExp().filter(e=>inRange(e.fecha,range)).sort((a,b)=>new Date(b.fecha)-new Date(a.fecha));
   document.getElementById('gastos-empty').classList.toggle('hidden',exp.length>0);
   document.getElementById('gastos-body').innerHTML=exp.map(e=>`<tr class="border-b border-white/5">
-    <td class="p-2 text-white/60">${e.fecha}</td><td class="p-2">${e.concepto}</td>
-    <td class="p-2"><span class="tag" style="background:rgba(255,255,255,.08);color:#fff">${e.categoria}</span></td>
+    <td class="p-2 text-white/60">${esc(e.fecha)}</td><td class="p-2">${esc(e.concepto)}</td>
+    <td class="p-2"><span class="tag" style="background:rgba(255,255,255,.08);color:#fff">${esc(e.categoria)}</span></td>
     <td class="p-2 text-right text-red-400 font-semibold">${money(e.monto)}</td>
     <td class="p-2 text-center"><button class="btn btn-ghost" style="padding:.25rem .5rem" onclick="delGasto(${e.id})"><i class="fas fa-trash"></i></button></td></tr>`).join('');
 }
@@ -2037,14 +2113,14 @@ window.renderConfigVentas=function(){
     const canceled=o.status==='cancelado';
     const ps=orderPayments(o);
     const paysHtml=ps.length
-      ? ps.map((p,i)=>`<div class="flex items-center justify-between gap-2 text-sm py-1 border-t border-white/5"><span class="text-white/60">${money(p.amount)}${p.items&&p.items.length?' · '+p.items.map(x=>x.qty+'× '+x.name).join(', '):''}</span>${canceled?`<span class="tag" style="background:rgba(255,255,255,.08)">${metodoLabel(p.method)}</span>`:cvMethodSelect(o.id,i,p.method)}</div>`).join('')
+      ? ps.map((p,i)=>`<div class="flex items-center justify-between gap-2 text-sm py-1 border-t border-white/5"><span class="text-white/60">${money(p.amount)}${p.items&&p.items.length?' · '+esc(p.items.map(x=>x.qty+'× '+x.name).join(', ')):''}</span>${canceled?`<span class="tag" style="background:rgba(255,255,255,.08)">${metodoLabel(p.method)}</span>`:cvMethodSelect(o.id,i,p.method)}</div>`).join('')
       : `<div class="flex items-center justify-between gap-2 text-sm py-1 border-t border-white/5"><span class="text-white/60">${money(o.total)}</span>${canceled?`<span class="tag" style="background:rgba(255,255,255,.08)">${metodoLabel(o.paymentMethod)}</span>`:cvMethodSelect(o.id,-1,o.paymentMethod)}</div>`;
     return `<div class="rounded-xl p-3 border ${canceled?'border-red-500/30 opacity-60':'border-white/10'}">
       <div class="flex items-center justify-between mb-1">
-        <div><span class="font-bold">${o.table||'Sin mesa'}</span> <span class="text-white/40 text-xs">#${String(o.id).slice(-4)} · ${fmtDateTime(o.paidAt||o.createdAt)} · ${o.paidBy||'—'}</span></div>
+        <div><span class="font-bold">${esc(o.table||'Sin mesa')}</span> <span class="text-white/40 text-xs">#${String(o.id).slice(-4)} · ${fmtDateTime(o.paidAt||o.createdAt)} · ${esc(o.paidBy||'—')}</span></div>
         <span class="gold font-bold">${money(o.total)}</span>
       </div>
-      <div class="text-white/50 text-xs mb-1">${(o.items||[]).map(i=>i.qty+'× '+itemLabel(i)).join(', ')}</div>
+      <div class="text-white/50 text-xs mb-1">${esc((o.items||[]).filter(Boolean).map(i=>i.qty+'× '+itemLabel(i)).join(', '))}</div>
       ${paysHtml}
       <div class="flex justify-end mt-2">
         ${canceled
@@ -2124,23 +2200,24 @@ function setupListeners(){
     if(!firstSnapshot && n>lastNew){beep();showToast('🔔 ¡Nuevo pedido!');}
     lastNew=n;firstSnapshot=false;
     renderAll();
-  });
-  db.ref('inventory').on('value',s=>{invCache=s.val()||{};renderAll();});
-  db.ref('expenses').on('value',s=>{expCache=s.val()||{};renderAll();});
+  },listenErr('orders'));
+  db.ref('inventory').on('value',s=>{invCache=s.val()||{};renderAll();},listenErr('inventory'));
+  db.ref('expenses').on('value',s=>{expCache=s.val()||{};renderAll();},listenErr('expenses'));
   db.ref('productCosts').on('value',s=>{
     const v=s.val()||[];costsCache={};
     (Array.isArray(v)?v:Object.values(v)).forEach(c=>{if(c&&c.name)costsCache[c.name]=+c.cost;});
-    renderAll();
-  });
+    costosDirty=false;renderAll();
+  },listenErr('productCosts'));
   db.ref('recipes').on('value',s=>{
     const v=s.val()||{};recipesCache={};
     Object.values(v).forEach(r=>{if(r&&r.product)recipesCache[norm(r.product)]=r;});
     renderAll();
-  });
-  db.ref('settings/fondoByDate').on('value',s=>{fondoByDate=s.val()||{};const t=fondoByDate[todayStr()];cashFloatCache=t?(+t.total||0):0;renderAll();});
-  db.ref('discounts').on('value',s=>{discountsCache=s.val()||{};if(activeTab==='config')renderConfig();});
-  db.ref('users').on('value',s=>{usersCache=s.val()||{};renderConfig();});
-  db.ref('cortes').on('value',s=>{cortesCache=s.val()||{};if(activeTab==='reportes')renderReportes();});
+  },listenErr('recipes'));
+  db.ref('settings/fondoByDate').on('value',s=>{fondoByDate=s.val()||{};const t=fondoByDate[todayStr()];cashFloatCache=t?(+t.total||0):0;renderAll();},listenErr('settings/fondoByDate'));
+  db.ref('discounts').on('value',s=>{discountsCache=s.val()||{};if(activeTab==='config')renderConfig();},listenErr('discounts'));
+  // La lista de usuarios puede estar restringida al dueño: si se niega, no es un error para empleados.
+  db.ref('users').on('value',s=>{usersCache=s.val()||{};if(activeTab==='config')renderConfig();},e=>console.warn('users:',e&&e.message));
+  db.ref('cortes').on('value',s=>{cortesCache=s.val()||{};if(activeTab==='reportes')renderReportes();},listenErr('cortes'));
   db.ref('menu').on('value',s=>{
     const fb=s.val();
     if(fb&&typeof fb==='object'&&Object.keys(fb).length){
@@ -2153,14 +2230,36 @@ function setupListeners(){
           return o;
         });
       });
-      MENU_DATA=m;
-      Object.keys(m).forEach(k=>{if(!SECTION_TITLES[k])SECTION_TITLES[k]=k.charAt(0).toUpperCase()+k.slice(1);});
+      // Firebase borra las categorías vacías y ordena las llaves alfabéticamente:
+      // conservamos todas las categorías base y su orden original.
+      const ordered={};
+      Object.keys(DEFAULT_MENU).forEach(k=>{ordered[k]=m[k]||[];});
+      Object.keys(m).forEach(k=>{if(!ordered[k])ordered[k]=m[k];});
+      MENU_DATA=ordered;
+      Object.keys(ordered).forEach(k=>{if(!SECTION_TITLES[k])SECTION_TITLES[k]=k.charAt(0).toUpperCase()+k.slice(1);});
     }else{
       MENU_DATA=JSON.parse(JSON.stringify(DEFAULT_MENU));
     }
-    menuDraft=null;
+    if(!menuSaving)menuDraft=null;   // no pisar un cambio que se está guardando
     renderAll();
-  });
+    if(document.getElementById('posModal').classList.contains('open'))renderPOS();
+  },listenErr('menu'));
+}
+function listenErr(path){
+  return function(e){
+    console.error('Firebase: se perdió el acceso de lectura a '+path,e);
+    showToast('⚠️ Sin permiso para leer "'+path+'" en Firebase. Cierra sesión y vuelve a entrar.');
+  };
+}
+// Los listeners se conectan DESPUÉS de iniciar sesión. Si se conectaban antes (como
+// estaba) y las reglas piden sesión, Firebase los cancelaba y ya no se reconectaban.
+let listenersOn=false;
+const LISTEN_PATHS=['orders','inventory','expenses','productCosts','recipes','settings/fondoByDate','discounts','users','cortes','menu'];
+function startListeners(){if(listenersOn)return;listenersOn=true;setupListeners();}
+function stopListeners(){
+  if(!listenersOn)return;listenersOn=false;
+  LISTEN_PATHS.forEach(p=>db.ref(p).off());
+  firstSnapshot=true;
 }
 
 /* ============ CLIENTES: se calculan directamente de los pedidos ============ */
@@ -2203,7 +2302,7 @@ function renderClientes(){
         <i class="fas fa-chevron-${open?'up':'down'} text-white/50"></i>
       </button>
       <div class="${open?'':'hidden'} overflow-x-auto"><table class="w-full text-sm"><tbody>
-        ${arr.map(g=>`<tr class="border-t border-white/5"><td class="p-2 pl-4 font-medium">${g.name||'—'}</td><td class="p-2 text-white/60">${g.phone||'—'}</td><td class="p-2 text-white/50 text-right pr-4">${g.ultimaVisita?fmtDateTime(g.ultimaVisita):'—'}</td></tr>`).join('')}
+        ${arr.map(g=>`<tr class="border-t border-white/5"><td class="p-2 pl-4 font-medium">${esc(g.name||'—')}</td><td class="p-2 text-white/60">${esc(g.phone||'—')}</td><td class="p-2 text-white/50 text-right pr-4">${g.ultimaVisita?fmtDateTime(g.ultimaVisita):'—'}</td></tr>`).join('')}
       </tbody></table></div>
     </div>`;
   }).join('');
@@ -2227,7 +2326,8 @@ window.downloadClientes=function(){
   showToast('Descargando clientes ('+gran+')');
 };
 if(typeof db!=='undefined'&&db){
-  setupListeners();
+  // setupListeners() se llama desde onAuthStateChanged al haber sesión (startListeners).
+  if(currentUser)startListeners();
 }else{
   showToast('⚠️ No se pudo conectar con Firebase (revisa tu internet)');
   console.warn('Firebase no inicializado: revisa la conexión a internet o el bloque firebaseConfig en este archivo.');
