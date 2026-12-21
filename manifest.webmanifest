@@ -1,0 +1,19 @@
+{
+  "name": "Shell's Bread — Panel San Isidro",
+  "short_name": "Shell's Panel",
+  "description": "Panel de administración de Shell's Bread, sucursal San Isidro.",
+  "lang": "es-MX",
+  "dir": "ltr",
+  "start_url": "/admin.html",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0c0c0d",
+  "theme_color": "#0c0c0d",
+  "categories": ["business", "food", "productivity"],
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

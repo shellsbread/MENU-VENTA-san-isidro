@@ -3,6 +3,15 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<!-- ===== App instalable (PWA) ===== -->
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0c0c0d">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Shell's Panel">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <title>Panel Admin - Shell's Bread</title>
 <script src="https://cdn.tailwindcss.com"></script>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
@@ -124,6 +133,7 @@ tr.low td{background:rgba(239,68,68,.08)}
       <button class="tab-btn" data-tab="config"><i class="fas fa-gear"></i> Config <i class="fas fa-lock text-xs opacity-60"></i></button>
     </nav>
     <div class="flex items-center gap-2">
+      <button id="btn-instalar" class="btn btn-ghost hidden" style="padding:.3rem .6rem" onclick="instalarApp()" title="Instalar la app"><i class="fas fa-download"></i></button>
       <span id="user-chip" class="text-xs text-white/60 hidden sm:inline"></span>
       <button id="logout-btn" class="btn btn-ghost hidden" style="padding:.3rem .6rem" onclick="appLogout()" title="Cerrar sesión"><i class="fas fa-right-from-bracket"></i></button>
       <div class="hidden lg:flex items-center gap-2 text-xs text-white/40" id="clock"></div>
@@ -142,6 +152,8 @@ tr.low td{background:rgba(239,68,68,.08)}
     </div>
     <p id="app-login-err" class="text-red-400 text-sm mt-2 hidden">Usuario o contraseña incorrectos.</p>
     <button class="btn btn-gold w-full mt-5" onclick="doAppLogin()"><i class="fas fa-right-to-bracket"></i> Entrar</button>
+    <button id="btn-instalar-login" class="btn btn-ghost w-full mt-3 hidden" onclick="instalarApp()"><i class="fas fa-download"></i> Instalar la app</button>
+    <p id="ayuda-ios" class="text-white/35 text-xs mt-3 hidden">Para instalarla en iPhone: toca <i class="fas fa-arrow-up-from-bracket"></i> Compartir y despues "Anadir a pantalla de inicio".</p>
   </div>
 </div>
 
@@ -764,7 +776,37 @@ const SECTION_TITLES={alimentos:"Alimentos",desayunos:"Desayunos","pan-salado":"
 let ordersCache={}, invCache={}, costsCache={}, expCache={}, recipesCache={};
 let cashFloatCache=0, fondoCounts={}, cortesCache={}, clientsCache={}, discountsCache={}, fondoByDate={};
 let invView='insumos';
-function getOrders(){return Object.values(ordersCache).filter(Boolean);}
+/* ===== Carga en dos tiempos =====
+   Antes el panel descargaba los 4500+ pedidos de toda la historia (3 MB) cada vez que se abria.
+   Ahora el listener en vivo trae solo los ultimos DIAS_EN_VIVO dias, y el historico completo se
+   baja UNA sola vez por sesion al entrar a Reportes, Clientes o Costos, que son las unicas
+   secciones que miran hacia atras. Sube o baja DIAS_EN_VIVO si lo necesitas. */
+const DIAS_EN_VIVO = 30;
+const corteHistorico = () => String(Date.now() - DIAS_EN_VIVO*86400000);
+let histCache={}, histCargado=false, histCargando=false, _pedidosUnidos=null;
+function invalidarUnion(){ _pedidosUnidos=null; }
+function getOrders(){
+  if(!histCargado) return Object.values(ordersCache).filter(Boolean);
+  if(!_pedidosUnidos) _pedidosUnidos=Object.values(Object.assign({},histCache,ordersCache)).filter(Boolean);
+  return _pedidosUnidos;
+}
+// Busca un pedido por id, este entre los recientes o en el historico ya cargado.
+function pedido(id){ return ordersCache[id] || histCache[id] || null; }
+function cargarHistorico(){
+  if(histCargado || histCargando || !auth.currentUser) return;
+  histCargando=true;
+  showToast('Cargando historico\u2026');
+  db.ref('orders').orderByKey().endAt(corteHistorico()).once('value')
+    .then(function(s){
+      histCache=s.val()||{}; histCargado=true; invalidarUnion(); renderAll();
+      showToast('Historico cargado \u2713');
+    })
+    .catch(function(e){
+      console.error('No se pudo cargar el historico:',e);
+      showToast('No se pudo cargar el historico. Revisa tu conexion.');
+    })
+    .then(function(){ histCargando=false; });
+}
 function getInv(){return Object.values(invCache).filter(Boolean);}
 function getExp(){return Object.values(expCache).filter(Boolean);}
 function getCosts(){return costsCache;}
@@ -1110,6 +1152,7 @@ function switchTab(t){
   if(OWNER_TABS.includes(t)&&!isOwner()){showToast('Solo el dueño puede entrar aquí');return;}
   activeTab=t;
   document.querySelectorAll('.tab-btn').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));
+  if(t==='reportes'||t==='clientes'||t==='costos') cargarHistorico();
   ['cocina','caja','inventario','costos','reportes','clientes','config'].forEach(s=>document.getElementById('tab-'+s).classList.toggle('hidden',s!==t));
   renderAll();
 }
@@ -1323,7 +1366,7 @@ window.confirmPay=function(){
   if(document.getElementById('pay-split').checked)return registerSplitPayment();
   const id=+document.getElementById('pay-id').value;
   const method=document.getElementById('pay-method').value;
-  const order=ordersCache[id];if(!order)return;
+  const order=pedido(id);if(!order)return;
   const bal=orderBalance(order);
   const cash=+document.getElementById('pay-cash').value||0;
   const change=method==='efectivo'&&cash?Math.max(0,cash-bal):0;
@@ -1344,7 +1387,7 @@ window.confirmPay=function(){
 function registerSplitPayment(){
   const id=+document.getElementById('pay-id').value;
   const method=document.getElementById('pay-method').value;
-  const order=ordersCache[id];if(!order)return;
+  const order=pedido(id);if(!order)return;
   const amount=splitAmount(order);
   if(amount<=0){showToast('Elige piezas o escribe un monto');return;}
   const cash=method==='efectivo'?(+document.getElementById('pay-cash').value||0):0;
@@ -1520,7 +1563,7 @@ async function shareTicketDoc(o){
     else showToast('PDF descargado');
   }
 }
-window.shareTicket=function(id){const o=ordersCache[id];if(!o)return;shareTicketDoc(o);};
+window.shareTicket=function(id){const o=pedido(id);if(!o)return;shareTicketDoc(o);};
 function ticketHTML(o){
   const rows=(o.items||[]).filter(Boolean).map(i=>`<tr><td>${esc(i.qty)}x ${esc(itemLabel(i))}${i.note?'<br><span style="font-size:10px">• '+esc(i.note)+'</span>':''}${(i.extras||[]).map(e=>'<br><span style="font-size:10px">+ '+esc(e.name)+' '+money(e.price)+'</span>').join('')}${i.discount&&i.discount.type?'<br><span style="font-size:10px">'+discLabel(i.discount)+' -'+money(lineDiscount(i))+'</span>':''}</td><td style="text-align:right;vertical-align:top">${money(lineTotal(i))}</td></tr>`).join('');
   const efe=o.paymentMethod==='efectivo'&&(+o.paidCash)?`<div class="row"><span>Efectivo</span><span>${money(o.paidCash)}</span></div><div class="row"><span>Cambio</span><span>${money(o.paidChange||0)}</span></div>`:'';
@@ -1558,7 +1601,7 @@ function ticketHTML(o){
   </body></html>`;
 }
 window.printTicket=function(id){
-  const o=ordersCache[id];if(!o)return;
+  const o=pedido(id);if(!o)return;
   const w=window.open('','_blank','width=320,height=600');
   if(!w){showToast('Permite ventanas emergentes para imprimir');return;}
   w.document.write(ticketHTML(o));w.document.close();
@@ -1578,7 +1621,7 @@ window.openPOS=function(){
   renderPOS(); openModal('posModal');
 };
 window.openPOSedit=function(id){
-  const o=ordersCache[id]; if(!o)return;
+  const o=pedido(id); if(!o)return;
   posReset(); posEditId=id;
   posCart=(o.items||[]).map(i=>({name:i.name,price:+i.price,size:i.size||'',qty:i.qty,note:i.note||'',extras:(i.extras||[]).map(e=>({name:e.name,price:+e.price||0})),discount:i.discount&&i.discount.type?{...i.discount}:null,paidQty:+i.paidQty||0}));
   document.getElementById('pos-name').value=o.table||'';
@@ -2018,7 +2061,10 @@ function renderReportes(){
   document.getElementById('rep-gastos').textContent=money(gastos);
   const g=document.getElementById('rep-ganancia');g.textContent=money(ganancia);
   g.className='stat-num '+(ganancia>=0?'text-green-400':'text-red-400');
-  document.getElementById('rep-margen').textContent='Margen '+margen+'%';
+  // Sin costos de producto cargados, cogs=0 y el margen saldria 100%: eso enganaria.
+  document.getElementById('rep-margen').textContent = (cogs===0 && ventas>0)
+    ? 'Margen no calculable: faltan costos'
+    : 'Margen '+margen+'%';
   // ticket promedio
   document.getElementById('rep-promedio').textContent=money(sales.length?ventas/sales.length:0);
   // ventas por cajero
@@ -2131,7 +2177,7 @@ window.renderConfigVentas=function(){
   }).join('');
 };
 window.cvChangeMethod=function(orderId,idx,method){
-  const o=ordersCache[orderId];if(!o)return;
+  const o=pedido(orderId);if(!o)return;
   const ps=orderPayments(o);
   if(ps.length&&idx>=0){const np=ps.map((p,i)=>i===idx?Object.assign({},p,{method}):p);const upd={payments:np};if(np.length===1)upd.paymentMethod=method;db.ref('orders/'+orderId).update(upd);}
   else{db.ref('orders/'+orderId).update({paymentMethod:method});}
@@ -2139,7 +2185,7 @@ window.cvChangeMethod=function(orderId,idx,method){
   setTimeout(()=>{renderConfigVentas();if(activeTab==='reportes')renderReportes();if(activeTab==='caja')renderCaja();},250);
 };
 window.cvCancel=function(orderId){
-  const o=ordersCache[orderId];if(!o)return;
+  const o=pedido(orderId);if(!o)return;
   if(!confirm('¿Cancelar esta venta? El dinero se quita de los reportes y del corte para que cuadre la caja.'))return;
   const wasCobrado=o.status==='cobrado';
   db.ref('orders/'+orderId).update({status:'cancelado',canceledAt:new Date().toISOString(),canceledBy:userLabel()});
@@ -2148,7 +2194,7 @@ window.cvCancel=function(orderId){
   setTimeout(()=>{renderConfigVentas();if(activeTab==='reportes')renderReportes();if(activeTab==='caja')renderCaja();},250);
 };
 window.cvReactivar=function(orderId){
-  const o=ordersCache[orderId];if(!o)return;
+  const o=pedido(orderId);if(!o)return;
   if(!confirm('¿Reactivar esta venta como cobrada?'))return;
   db.ref('orders/'+orderId).update({status:'cobrado',paidAt:o.paidAt||new Date().toISOString(),canceledAt:null,canceledBy:null});
   deductInventory(o);
@@ -2194,8 +2240,9 @@ function renderAll(){
 /* ============ Listeners en tiempo real de Firebase ============ */
 let lastNew=0, firstSnapshot=true;
 function setupListeners(){
-  db.ref('orders').on('value',s=>{
-    ordersCache=s.val()||{};
+  qOrders=db.ref('orders').orderByKey().startAt(corteHistorico());
+  qOrders.on('value',s=>{
+    ordersCache=s.val()||{}; invalidarUnion();
     const n=getOrders().filter(o=>o.status==='nuevo').length;
     if(!firstSnapshot && n>lastNew){beep();showToast('🔔 ¡Nuevo pedido!');}
     lastNew=n;firstSnapshot=false;
@@ -2253,12 +2300,14 @@ function listenErr(path){
 }
 // Los listeners se conectan DESPUÉS de iniciar sesión. Si se conectaban antes (como
 // estaba) y las reglas piden sesión, Firebase los cancelaba y ya no se reconectaban.
-let listenersOn=false;
+let listenersOn=false, qOrders=null;
 const LISTEN_PATHS=['orders','inventory','expenses','productCosts','recipes','settings/fondoByDate','discounts','users','cortes','menu'];
 function startListeners(){if(listenersOn)return;listenersOn=true;setupListeners();}
 function stopListeners(){
   if(!listenersOn)return;listenersOn=false;
+  if(qOrders){qOrders.off();qOrders=null;}
   LISTEN_PATHS.forEach(p=>db.ref(p).off());
+  histCache={};histCargado=false;histCargando=false;invalidarUnion();
   firstSnapshot=true;
 }
 
@@ -2341,6 +2390,56 @@ setInterval(tick,1000);tick();
 
 applySession();
 renderAll();
+</script>
+
+<!-- ===== Instalar como app + funcionamiento sin internet ===== -->
+<script>
+(function(){
+  var pendiente = null;
+  var yaEsApp = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+
+  function botones(){
+    return [document.getElementById("btn-instalar"), document.getElementById("btn-instalar-login")].filter(Boolean);
+  }
+  function mostrar(v){ botones().forEach(function(b){ b.classList.toggle("hidden", !v); }); }
+
+  // Chrome, Edge y Android avisan cuando la pagina cumple los requisitos para instalarse.
+  window.addEventListener("beforeinstallprompt", function(e){
+    e.preventDefault();      // cancelamos el aviso automatico del navegador
+    pendiente = e;           // y lo lanzamos nosotros cuando pulsen el boton
+    if(!yaEsApp) mostrar(true);
+  });
+
+  window.instalarApp = function(){
+    if(pendiente){
+      pendiente.prompt();
+      pendiente.userChoice.then(function(r){
+        if(r && r.outcome === "accepted") mostrar(false);
+        pendiente = null;
+      });
+      return;
+    }
+    if(window.showToast) showToast("Abre el menu del navegador y elige Instalar aplicacion");
+  };
+
+  window.addEventListener("appinstalled", function(){
+    pendiente = null; mostrar(false);
+    if(window.showToast) showToast("App instalada \u2713");
+  });
+
+  // iPhone y iPad no emiten ese aviso: se le explica al usuario el paso manual.
+  if(/iphone|ipad|ipod/i.test(navigator.userAgent) && !yaEsApp){
+    var a = document.getElementById("ayuda-ios"); if(a) a.classList.remove("hidden");
+  }
+
+  if("serviceWorker" in navigator){
+    window.addEventListener("load", function(){
+      navigator.serviceWorker.register("/sw.js").catch(function(e){
+        console.warn("No se pudo registrar el service worker:", e);
+      });
+    });
+  }
+})();
 </script>
 </body>
 </html>
